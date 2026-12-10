@@ -92,6 +92,11 @@
           </button>
         </div>
 
+        <div id="scanner-burst-bar" class="burst-bar hidden">
+          <button id="scanner-burst-btn" class="burst-btn" type="button">⚡ Mode rafale : OFF</button>
+          <small>Ajout +1 auto pour les produits déjà connus</small>
+        </div>
+
         <div class="scanner-body">
           <div id="scanner-camera-box" class="scanner-camera-box">
             <div id="scanner-reader" class="scanner-reader"></div>
@@ -176,8 +181,12 @@
               <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
             </label>
             <div id="prod-expiry-wrap" class="field">
-              <span>Date de péremption (optionnel)</span>
-              <input id="prod-expiry" type="date" />
+              <span>Dates de péremption / Lots (optionnel)</span>
+              <div class="input-with-btn">
+                <input id="prod-expiry" type="date" />
+                <input id="prod-lot-qty" class="lot-qty-input" type="number" min="1" step="1" value="1" title="Quantité du lot" aria-label="Quantité du lot" />
+                <button id="prod-add-lot-btn" class="btn btn-secondary btn-sm" type="button">+ Lot</button>
+              </div>
               <div class="dlc-shortcuts">
                 <button class="chip-btn" data-dlc-days="3" type="button">+3 j</button>
                 <button class="chip-btn" data-dlc-days="7" type="button">+7 j</button>
@@ -186,8 +195,17 @@
                 <button class="chip-btn" data-dlc-days="90" type="button">+3 mois</button>
                 <button class="chip-btn" data-dlc-days="clear" type="button">Effacer</button>
               </div>
+              <div id="prod-lots-list" class="lots-list"></div>
             </div>
           </div>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Produit entamé / ouvert</strong>
+              <small>Indique qu'une unité est déjà ouverte dans le frigo ou le placard.</small>
+            </div>
+            <input id="prod-opened" class="toggle-switch" type="checkbox" />
+          </label>
 
           <label class="field">
             <span>Note (optionnel)</span>
@@ -197,6 +215,33 @@
           <div class="modal-actions">
             <button id="prod-delete-btn" class="btn btn-danger-outline hidden" type="button">Supprimer</button>
             <button class="btn btn-primary" type="submit">Enregistrer</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal Connexion Foyer (Supabase Auth) -->
+    <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="auth-modal-title" class="modal-title">🔐 Connexion foyer</h2>
+          <button id="auth-close-btn" class="icon-btn" type="button" aria-label="Fermer">✕</button>
+        </div>
+        <p class="muted-text">
+          Connecte-toi avec le compte Supabase de ton foyer pour synchroniser et protéger ton stock.
+        </p>
+        <form id="auth-modal-form" class="modal-form">
+          <label class="field">
+            <span>Email</span>
+            <input id="auth-email" type="email" required autocomplete="email" placeholder="exemple@email.com" />
+          </label>
+          <label class="field">
+            <span>Mot de passe</span>
+            <input id="auth-password" type="password" required autocomplete="current-password" minlength="6" placeholder="6 caractères minimum" />
+          </label>
+          <div class="btn-row-wrap">
+            <button id="auth-signin-btn" class="btn btn-primary" type="submit">Se connecter</button>
+            <button id="auth-signup-btn" class="btn btn-secondary" type="button">Créer un compte</button>
           </div>
         </form>
       </div>

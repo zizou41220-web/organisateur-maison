@@ -15,11 +15,24 @@
 
   const CATEGORY_MAP = Object.fromEntries(CATEGORIES.map((c) => [c.id, c]));
 
+  const AISLE_ORDER = [
+    'Fruits & Légumes',
+    'Frais',
+    'Surgelés',
+    'Épicerie',
+    'Boissons',
+    'Hygiène & Beauté',
+    'Entretien',
+    'Maison',
+    'Autres',
+  ];
+
   const DEFAULT_SETTINGS = {
     autoAddToShopping: true,
     soundEnabled: true,
     vibrateEnabled: true,
     showExpiryDates: false,
+    fastScanMode: false,
   };
 
   const DEMO_PRODUCTS = [
@@ -103,6 +116,7 @@
   OM.config = {
     CATEGORIES,
     CATEGORY_MAP,
+    AISLE_ORDER,
     DEFAULT_SETTINGS,
     DEMO_PRODUCTS,
     DEFAULT_SUPABASE_CONFIG,

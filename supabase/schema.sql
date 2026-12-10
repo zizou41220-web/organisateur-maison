@@ -1,5 +1,6 @@
 -- Organisateur Maison — Schéma Supabase (PostgreSQL)
 -- Copiez-collez tout ce script dans Supabase -> SQL Editor -> New query -> Run.
+-- Ce script est sûr à ré-exécuter sur une base existante (ne supprime aucune donnée).
 
 create extension if not exists pgcrypto;
 
@@ -16,10 +17,18 @@ create table if not exists public.organisateur_produits (
   pack_size integer not null default 1 check (pack_size >= 1),
   unit text not null default 'pièce',
   expiry_date date,
+  is_opened boolean not null default false,
+  expiry_lots jsonb not null default '[]'::jsonb,
   notes text not null default '',
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Migration non-destructive si la table existait déjà
+alter table public.organisateur_produits
+  add column if not exists is_opened boolean not null default false;
+alter table public.organisateur_produits
+  add column if not exists expiry_lots jsonb not null default '[]'::jsonb;
 
 -- 2. Liste de courses ('todo') et caddie en cours ('in_cart')
 create table if not exists public.organisateur_courses (
@@ -73,9 +82,7 @@ create trigger trg_organisateur_courses_updated_at
   for each row execute function public.organisateur_set_updated_at();
 
 -- Row Level Security (RLS)
--- Mode foyer personnel sans connexion (clé publique anon de votre projet privé).
--- IMPORTANT : Si vous ajoutez une authentification plus tard, remplacez `using (true)`
--- par `using (auth.role() = 'authenticated')` et `with check (auth.role() = 'authenticated')`.
+-- Accès réservé aux utilisateurs connectés via Supabase Auth (votre compte foyer).
 alter table public.organisateur_produits enable row level security;
 alter table public.organisateur_courses enable row level security;
 alter table public.organisateur_mouvements enable row level security;
@@ -84,22 +91,22 @@ drop policy if exists "Organisateur acces produits" on public.organisateur_produ
 create policy "Organisateur acces produits"
   on public.organisateur_produits
   for all
-  using (true)
-  with check (true);
+  using (auth.role() = 'authenticated')
+  with check (auth.role() = 'authenticated');
 
 drop policy if exists "Organisateur acces courses" on public.organisateur_courses;
 create policy "Organisateur acces courses"
   on public.organisateur_courses
   for all
-  using (true)
-  with check (true);
+  using (auth.role() = 'authenticated')
+  with check (auth.role() = 'authenticated');
 
 drop policy if exists "Organisateur acces mouvements" on public.organisateur_mouvements;
 create policy "Organisateur acces mouvements"
   on public.organisateur_mouvements
   for all
-  using (true)
-  with check (true);
+  using (auth.role() = 'authenticated')
+  with check (auth.role() = 'authenticated');
 
 -- Activation du temps réel (Realtime) entre smartphone et PC
 do $$

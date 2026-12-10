@@ -1,4 +1,4 @@
-const CACHE_NAME = 'organisateur-maison-v5';
+const CACHE_NAME = 'organisateur-maison-v6';
 
 const APP_SHELL_ASSETS = [
   './',

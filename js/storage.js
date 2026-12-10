@@ -73,6 +73,12 @@ let realtimeChannel = null;
 let syncInFlight = false;
 let syncRequestedAgain = false;
 
+const authListeners = new Set();
+let authState = {
+  user: null,
+  loading: false,
+};
+
 function saveStateToDisk() {
   try {
     localStorage.setItem(STATE_KEY, JSON.stringify(state));
@@ -131,6 +137,26 @@ function subscribe(fn) {
 function subscribeSync(fn) {
   syncListeners.add(fn);
   return () => syncListeners.delete(fn);
+}
+
+function getAuthState() {
+  return authState;
+}
+
+function subscribeAuth(fn) {
+  authListeners.add(fn);
+  return () => authListeners.delete(fn);
+}
+
+function setAuthState(patch) {
+  authState = { ...authState, ...patch };
+  for (const fn of authListeners) {
+    try {
+      fn(authState);
+    } catch {
+      // Isolate listener errors
+    }
+  }
 }
 
 function normalizeSupabaseUrl(rawUrl) {
@@ -219,12 +245,109 @@ async function ensureSupabaseClient() {
   }
   const { createClient } = await getSupabaseLib();
   const client = createClient(cfg.url, cfg.anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: { persistSession: true, autoRefreshToken: true },
   });
   client.__cfgUrl = cfg.url;
   client.__cfgKey = cfg.anonKey;
+  client.auth.onAuthStateChange((event, session) => {
+    const nextUser = session?.user || null;
+    const prevId = authState.user?.id || null;
+    const nextId = nextUser?.id || null;
+    if (prevId !== nextId) {
+      setAuthState({ user: nextUser });
+    }
+    if (event === 'SIGNED_IN' && nextUser) {
+      syncNow().catch(() => {});
+      startRealtime().catch(() => {});
+    } else if (event === 'SIGNED_OUT') {
+      stopRealtime();
+      setSyncState({ status: 'auth_required', message: 'Connexion requise' });
+    }
+  });
   supabaseClient = client;
   return client;
+}
+
+function isAuthOrRlsError(err) {
+  const txt = `${err?.code || ''} ${err?.message || ''} ${err?.details || ''}`;
+  return /42501|row-level security|permission denied|jwt|not authorized|unauthorized/i.test(txt);
+}
+
+function isMissingColumnError(err) {
+  const txt = `${err?.message || ''} ${err?.details || ''}`;
+  return /(expiry_lots|is_opened)/i.test(txt) && /(column|schema cache)/i.test(txt);
+}
+
+async function signInWithPassword(email, password) {
+  const cleanEmail = String(email || '').trim();
+  if (!cleanEmail || !password) {
+    return { ok: false, message: 'Renseigne ton email et ton mot de passe.' };
+  }
+  setAuthState({ loading: true });
+  try {
+    const client = await ensureSupabaseClient();
+    if (!client) return { ok: false, message: 'Configure Supabase dans Réglages avant de te connecter.' };
+    const { data, error } = await client.auth.signInWithPassword({ email: cleanEmail, password });
+    if (error) {
+      return { ok: false, message: error.message };
+    }
+    setAuthState({ user: data?.user || null });
+    await syncNow();
+    await startRealtime();
+    return { ok: true, user: data?.user || null };
+  } catch (err) {
+    return { ok: false, message: err?.message || 'Erreur de connexion' };
+  } finally {
+    setAuthState({ loading: false });
+  }
+}
+
+async function signUpWithPassword(email, password) {
+  const cleanEmail = String(email || '').trim();
+  if (!cleanEmail || !password || password.length < 6) {
+    return { ok: false, message: 'Renseigne un email valide et un mot de passe (6 caractères min).' };
+  }
+  setAuthState({ loading: true });
+  try {
+    const client = await ensureSupabaseClient();
+    if (!client) return { ok: false, message: 'Configure Supabase dans Réglages avant de créer un compte.' };
+    const { data, error } = await client.auth.signUp({ email: cleanEmail, password });
+    if (error) {
+      return { ok: false, message: error.message };
+    }
+    if (data?.session?.user) {
+      setAuthState({ user: data.session.user });
+      await syncNow();
+      await startRealtime();
+      return { ok: true, user: data.session.user, needsConfirmation: false };
+    }
+    return {
+      ok: true,
+      user: data?.user || null,
+      needsConfirmation: true,
+      message:
+        'Compte créé ! Vérifie ton email pour confirmer (ou désactive "Confirm email" dans Supabase → Authentication → Providers → Email).',
+    };
+  } catch (err) {
+    return { ok: false, message: err?.message || 'Impossible de créer le compte' };
+  } finally {
+    setAuthState({ loading: false });
+  }
+}
+
+async function signOut() {
+  try {
+    const client = await ensureSupabaseClient();
+    if (client) {
+      await client.auth.signOut();
+    }
+  } finally {
+    stopRealtime();
+    setAuthState({ user: null });
+    if (getSupabaseConfig()) {
+      setSyncState({ status: 'auth_required', message: 'Connexion requise' });
+    }
+  }
 }
 
 function stopRealtime() {
@@ -285,6 +408,9 @@ async function testSupabaseConnection(rawUrl, rawAnonKey) {
             'Connexion réussie mais les tables sont absentes : exécute le script supabase/schema.sql dans SQL Editor.',
         };
       }
+      if (isAuthOrRlsError(error)) {
+        return { ok: true, url, anonKey, authRequired: true };
+      }
       return { ok: false, message: `Erreur Supabase : ${error.message}` };
     }
     return { ok: true, url, anonKey };
@@ -321,8 +447,37 @@ function toTimestamp(iso) {
   return Number.isNaN(t) ? 0 : t;
 }
 
+function normalizeExpiryLots(rawLots) {
+  let list = rawLots;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const byDate = new Map();
+  for (const item of list) {
+    if (!item || !item.date) continue;
+    const date = String(item.date).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const qty = Math.max(0, parseInt(item.qty ?? 1, 10) || 0);
+    if (qty <= 0) continue;
+    byDate.set(date, (byDate.get(date) || 0) + qty);
+  }
+  return Array.from(byDate.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, qty]) => ({ date, qty }));
+}
+
 function cleanProductRow(p) {
   const now = new Date().toISOString();
+  const stockQty = Math.max(0, parseInt(p.stock_qty ?? 0, 10) || 0);
+  const lots = normalizeExpiryLots(p.expiry_lots);
+  const earliestLotDate = lots.length > 0 ? lots[0].date : null;
+  const fallbackDate = p.expiry_date ? String(p.expiry_date).slice(0, 10) : null;
+
   return {
     id: p.id || generateId(),
     barcode: normalizeBarcode(p.barcode),
@@ -330,11 +485,13 @@ function cleanProductRow(p) {
     brand: String(p.brand || '').trim(),
     category: String(p.category || 'Épicerie').trim() || 'Épicerie',
     image_url: String(p.image_url || '').trim(),
-    stock_qty: Math.max(0, parseInt(p.stock_qty ?? 0, 10) || 0),
+    stock_qty: stockQty,
     min_stock: Math.max(0, parseInt(p.min_stock ?? 1, 10) || 0),
     pack_size: Math.max(1, parseInt(p.pack_size ?? 1, 10) || 1),
     unit: String(p.unit || 'pièce').trim() || 'pièce',
-    expiry_date: p.expiry_date ? String(p.expiry_date).slice(0, 10) : null,
+    expiry_date: earliestLotDate || fallbackDate,
+    is_opened: Boolean(p.is_opened && stockQty > 0),
+    expiry_lots: lots,
     notes: String(p.notes || '').trim(),
     created_at: p.created_at || now,
     updated_at: p.updated_at || now,
@@ -432,6 +589,8 @@ const PRODUCT_COMPARE_FIELDS = [
   'pack_size',
   'unit',
   'expiry_date',
+  'is_opened',
+  'expiry_lots',
   'notes',
 ];
 
@@ -449,7 +608,13 @@ const SHOPPING_COMPARE_FIELDS = [
 function rowsEqual(a, b, fields) {
   if (!a || !b) return false;
   for (const f of fields) {
-    if ((a[f] ?? null) !== (b[f] ?? null)) return false;
+    const av = a[f] ?? null;
+    const bv = b[f] ?? null;
+    if (Array.isArray(av) || Array.isArray(bv)) {
+      if (JSON.stringify(av || []) !== JSON.stringify(bv || [])) return false;
+    } else if (av !== bv) {
+      return false;
+    }
   }
   return true;
 }
@@ -629,6 +794,15 @@ async function syncNow({ silent = false } = {}) {
     return { ok: true };
   } catch (err) {
     const msg = err && err.message ? err.message : 'Erreur de synchronisation';
+    if (isMissingColumnError(err)) {
+      const schemaMsg = 'Exécute le nouveau supabase/schema.sql dans SQL Editor pour activer les nouvelles colonnes.';
+      setSyncState({ status: 'error', message: schemaMsg });
+      return { ok: false, message: schemaMsg };
+    }
+    if (isAuthOrRlsError(err) && !authState.user) {
+      setSyncState({ status: 'auth_required', message: 'Connexion requise' });
+      return { ok: false, authRequired: true, message: 'Connecte-toi à ton compte foyer pour synchroniser.' };
+    }
     setSyncState({ status: 'error', message: msg });
     return { ok: false, message: msg };
   } finally {
@@ -657,8 +831,19 @@ async function initStore() {
   });
 
   if (getSupabaseConfig()) {
+    const client = await ensureSupabaseClient();
+    if (client) {
+      try {
+        const { data } = await client.auth.getSession();
+        setAuthState({ user: data?.session?.user || null });
+      } catch {
+        setAuthState({ user: null });
+      }
+    }
     await syncNow();
-    await startRealtime();
+    if (authState.user || syncState.status === 'synced') {
+      await startRealtime();
+    }
   } else {
     setSyncState({ status: 'local', message: 'Stockage local', lastSyncAt: state.lastSyncAt });
   }
@@ -781,11 +966,44 @@ function adjustStock(productId, delta, reason = 'manual') {
   const appliedDelta = nextQty - product.stock_qty;
   const now = new Date().toISOString();
 
-  const updated = {
+  let nextLots = normalizeExpiryLots(product.expiry_lots);
+  let nextExpiryDate = product.expiry_date;
+  let nextOpened = product.is_opened;
+
+  if (appliedDelta < 0) {
+    nextOpened = false;
+    if (nextLots.length > 0) {
+      let toConsume = Math.abs(appliedDelta);
+      const remainingLots = [];
+      for (const lot of nextLots) {
+        if (toConsume <= 0) {
+          remainingLots.push(lot);
+        } else if (lot.qty > toConsume) {
+          remainingLots.push({ date: lot.date, qty: lot.qty - toConsume });
+          toConsume = 0;
+        } else {
+          toConsume -= lot.qty;
+        }
+      }
+      nextLots = remainingLots;
+      nextExpiryDate = nextLots.length > 0 ? nextLots[0].date : null;
+    } else if (nextQty === 0) {
+      nextExpiryDate = null;
+    }
+  }
+
+  if (nextQty === 0) {
+    nextOpened = false;
+  }
+
+  const updated = cleanProductRow({
     ...product,
     stock_qty: nextQty,
+    expiry_lots: nextLots,
+    expiry_date: nextExpiryDate,
+    is_opened: nextOpened,
     updated_at: now,
-  };
+  });
 
   state.products = state.products.map((p) => (p.id === productId ? updated : p));
   if (appliedDelta !== 0) {
@@ -800,6 +1018,50 @@ function adjustStock(productId, delta, reason = 'manual') {
   notifyState();
   scheduleSync();
   return { product: updated, appliedDelta, autoAddedToShopping };
+}
+
+function toggleProductOpened(productId) {
+  const product = findProductById(productId);
+  if (!product || product.stock_qty <= 0) return null;
+  const updated = cleanProductRow({
+    ...product,
+    is_opened: !product.is_opened,
+    updated_at: new Date().toISOString(),
+  });
+  state.products = state.products.map((p) => (p.id === productId ? updated : p));
+  notifyState();
+  scheduleSync();
+  return updated;
+}
+
+function addStockWithExpiry(productId, qty, expiryDate, reason = 'purchase') {
+  const product = findProductById(productId);
+  if (!product) return null;
+  const addQty = Math.max(1, parseInt(qty ?? 1, 10) || 1);
+  const now = new Date().toISOString();
+
+  let nextLots = normalizeExpiryLots(product.expiry_lots);
+  if (expiryDate) {
+    if (nextLots.length === 0 && product.expiry_date && product.stock_qty > 0) {
+      nextLots = normalizeExpiryLots([{ date: product.expiry_date, qty: product.stock_qty }]);
+    }
+    nextLots = normalizeExpiryLots([...nextLots, { date: expiryDate, qty: addQty }]);
+  }
+
+  const nextQty = product.stock_qty + addQty;
+  const updated = cleanProductRow({
+    ...product,
+    stock_qty: nextQty,
+    expiry_lots: nextLots,
+    expiry_date: nextLots.length > 0 ? nextLots[0].date : expiryDate || product.expiry_date,
+    updated_at: now,
+  });
+
+  state.products = state.products.map((p) => (p.id === productId ? updated : p));
+  recordMovement(updated, addQty, reason);
+  notifyState();
+  scheduleSync();
+  return { product: updated, appliedDelta: addQty, autoAddedToShopping: false };
 }
 
 function deleteProduct(productId) {
@@ -1080,6 +1342,11 @@ function importBackupJson(jsonText) {
     getSyncState,
     subscribe,
     subscribeSync,
+    getAuthState,
+    subscribeAuth,
+    signInWithPassword,
+    signUpWithPassword,
+    signOut,
     getSupabaseConfig,
     buildPhoneConfigLink,
     testSupabaseConnection,
@@ -1093,6 +1360,8 @@ function importBackupJson(jsonText) {
     findProductByName,
     upsertProduct,
     adjustStock,
+    toggleProductOpened,
+    addStockWithExpiry,
     deleteProduct,
     findShoppingItemMatch,
     addShoppingItem,
