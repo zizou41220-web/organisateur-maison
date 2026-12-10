@@ -1,26 +1,6 @@
 (() => {
   const OM = (window.OM = window.OM || {});
-  const { normalizeBarcode } = OM.utils;
-
-  function mapCategoriesToApp(tags = []) {
-    const joined = tags.join(' ').toLowerCase();
-    if (/frozen|surgel|ice-cream|glace/.test(joined)) return 'Surgelés';
-    if (/beverag|boisson|water|eau|juice|jus|soda|milk|lait|coffee|cafe|tea|the|beer|wine/.test(joined)) {
-      if (/dairy|milk|lait|yogurt|yaourt/.test(joined) && !/plant-based-beverages|water|soda|juice/.test(joined)) {
-        return 'Frais';
-      }
-      return 'Boissons';
-    }
-    if (/fruit|vegetable|legume|salad|salade|tomato|apple|banana/.test(joined)) return 'Fruits & Légumes';
-    if (/dairy|cheese|fromage|yogurt|yaourt|butter|beurre|meat|viande|fish|poisson|charcuterie|fresh|frais|egg|oeuf/.test(joined)) {
-      return 'Frais';
-    }
-    if (/hygiene|shampoo|soap|savon|toothpaste|dentifrice|cosmetic|beauty|deodorant/.test(joined)) {
-      return 'Hygiène & Beauté';
-    }
-    if (/cleaning|detergent|lessive|dishwashing|vaisselle|household/.test(joined)) return 'Entretien';
-    return 'Épicerie';
-  }
+  const { inferCategory, normalizeBarcode } = OM.utils;
 
   function parsePackSize(quantityStr = '') {
     const str = String(quantityStr || '').trim();
@@ -72,7 +52,7 @@
       }
 
       const brand = (p.brands || '').split(',')[0].trim();
-      const category = mapCategoriesToApp(p.categories_tags || []);
+      const category = inferCategory(`${rawName} ${brand}`, p.categories_tags || []) || 'Épicerie';
       const pack_size = parsePackSize(quantityLabel);
       const image_url = (p.image_front_small_url || '').trim();
 

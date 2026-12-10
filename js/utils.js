@@ -138,6 +138,98 @@
     return JSON.parse(new TextDecoder().decode(bytes));
   }
 
+  function inferCategory(text = '', tags = []) {
+    const raw = `${text || ''} ${Array.isArray(tags) ? tags.join(' ') : ''}`;
+    const hay = normalizeText(raw).replace(/[-_:]/g, ' ');
+    if (!hay) return null;
+
+    if (/(surgel|frozen|glace|sorbet|creme glacee|frite|pizza surgelee|batonnet|magnum|haagen)/.test(hay)) {
+      return 'Surgelés';
+    }
+    if (
+      /(lessive|adoucissant|vaisselle|eponge|javel|nettoyant|detergent|desinfect|sac poubelle|essuie tout|sopalin|balai|serpillere|anti calcaire|detachant|tablette lave|liquide rincage|wc|ajax|paic|ariel|skip|cif|mir|sun)/.test(
+        hay
+      )
+    ) {
+      return 'Entretien';
+    }
+    if (
+      /(shampoing|shampoo|gel douche|savon|dentifrice|brosse a dent|deodorant|coton|rasoir|creme|lotion|mouchoir|serviette|tampon|papier toilette|pq|beaute|cosmetic|hygiene|gel hydro|colgate|signal|dove|nivea|loreal|l oreal)/.test(
+        hay
+      )
+    ) {
+      return 'Hygiène & Beauté';
+    }
+    if (
+      /(eau|evian|volvic|cristaline|vittel|perrier|badoit|jus|nectar|soda|cola|coca|orangina|oasis|icetea|ice tea|limonade|sirop|biere|vin|cidre|champagne|cafe|expresso|dosette|senseo|nespresso|the|infusion|tisane|boisson|beverag|water|juice)/.test(
+        hay
+      )
+    ) {
+      return 'Boissons';
+    }
+    if (
+      /(pomme|poire|banane|orange|clementine|mandarine|citron|fraise|framboise|cerise|raisin|melon|pasteque|kiwi|mangue|ananas|avocat|tomate|salade|laitue|mache|roquette|carotte|pomme de terre|patate|oignon|ail|echalote|courgette|aubergine|poivron|concombre|haricot vert|brocoli|chou|poireau|champignon|epinard|radis|legume|fruit|persil|basilic|coriandre|ciboulette)/.test(
+        hay
+      )
+    ) {
+      return 'Fruits & Légumes';
+    }
+    if (
+      /(lait|lactel|candia|yaourt|yogurt|yogourt|fromage|emmental|gruyere|comte|camembert|brie|chevre|mozzarella|parmesan|raclette|beurre|margarine|creme fraiche|creme liquide|oeuf|jambon|lardon|poulet|dinde|steak|boeuf|porc|veau|agneau|saucisse|merguez|knacki|charcuterie|saumon|cabillaud|thon frais|truite|crevette|poisson|ravioli frais|pate feuilletee|pate brisee|dessert lacte|danone|yoplait|frais|dairy|meat|cheese|butter)/.test(
+        hay
+      )
+    ) {
+      return 'Frais';
+    }
+    if (
+      /(pile|ampoule|bougie|allumette|papier cuisson|papier alu|aluminium|film alimentaire|etirable|sac congelation|boite|bricolage|colle|scotch)/.test(
+        hay
+      )
+    ) {
+      return 'Maison';
+    }
+    if (
+      /(pate|spaghetti|coquillette|penne|tagliatelle|riz|semoule|couscous|quinoa|lentille|haricot|pois chiche|farine|sucre|sel|poivre|epice|huile|vinaigre|moutarde|mayonnaise|ketchup|sauce|pesto|bolognaise|concentre|conserve|thon|sardine|mais|petit pois|biscuit|gateau|chocolat|nutella|pate a tartiner|confiture|miel|cereale|muesli|pain|brioche|biscotte|chips|apero|cacahuete|bonbon)/.test(
+        hay
+      )
+    ) {
+      return 'Épicerie';
+    }
+    return null;
+  }
+
+  function addDaysIso(days) {
+    const d = new Date();
+    d.setDate(d.getDate() + (parseInt(days, 10) || 0));
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  function getExpiryStatus(expiryDate) {
+    if (!expiryDate) return null;
+    const parts = String(expiryDate).slice(0, 10).split('-');
+    if (parts.length !== 3) return null;
+    const target = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    if (Number.isNaN(target.getTime())) return null;
+
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const daysLeft = Math.round((target.getTime() - today.getTime()) / 86400000);
+
+    if (daysLeft < 0) {
+      return { state: 'expired', daysLeft, label: 'Périmé' };
+    }
+    if (daysLeft === 0) {
+      return { state: 'soon', daysLeft, label: "Expire aujourd'hui" };
+    }
+    if (daysLeft <= 3) {
+      return { state: 'soon', daysLeft, label: `Expire dans ${daysLeft} j` };
+    }
+    return { state: 'ok', daysLeft, label: `DLC ${parts[2]}/${parts[1]}/${parts[0]}` };
+  }
+
   OM.utils = {
     generateId,
     escapeHtml,
@@ -149,5 +241,8 @@
     debounce,
     encodeBase64UrlJson,
     decodeBase64UrlJson,
+    inferCategory,
+    addDaysIso,
+    getExpiryStatus,
   };
 })();

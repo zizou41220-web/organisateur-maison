@@ -175,10 +175,18 @@
               <span>Unité</span>
               <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
             </label>
-            <label id="prod-expiry-wrap" class="field">
+            <div id="prod-expiry-wrap" class="field">
               <span>Date de péremption (optionnel)</span>
               <input id="prod-expiry" type="date" />
-            </label>
+              <div class="dlc-shortcuts">
+                <button class="chip-btn" data-dlc-days="3" type="button">+3 j</button>
+                <button class="chip-btn" data-dlc-days="7" type="button">+7 j</button>
+                <button class="chip-btn" data-dlc-days="15" type="button">+15 j</button>
+                <button class="chip-btn" data-dlc-days="30" type="button">+1 mois</button>
+                <button class="chip-btn" data-dlc-days="90" type="button">+3 mois</button>
+                <button class="chip-btn" data-dlc-days="clear" type="button">Effacer</button>
+              </div>
+            </div>
           </div>
 
           <label class="field">

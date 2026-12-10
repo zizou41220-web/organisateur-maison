@@ -472,6 +472,21 @@ button {
   background: var(--blue-soft);
   color: #1e40af;
 }
+.stock-badge.soon {
+  background: var(--amber-soft);
+  color: #92400e;
+}
+.stock-badge.expired {
+  background: var(--danger-soft);
+  color: #991b1b;
+}
+
+.dlc-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
 
 /* Stepper */
 .stepper {
@@ -580,6 +595,12 @@ button {
   background: #f0fdfa;
   border-color: #99f6e4;
   color: var(--teal-dark);
+}
+
+.banner-danger {
+  background: var(--danger-soft);
+  border-color: #fecaca;
+  color: #991b1b;
 }
 
 .quick-add-card {

@@ -21,6 +21,7 @@
     importBackupJson,
     initStore,
     loadDemoData,
+    reclassifyAllProducts,
     saveAndConnectSupabase,
     subscribe,
     subscribeSync,
@@ -31,18 +32,24 @@
     validateAllCartToStock,
     validateCartItemToStock,
   } = OM.storage;
-  const { escapeHtml, formatRelativeDate, normalizeBarcode, playBeep, vibrate } = OM.utils;
+  const { addDaysIso, escapeHtml, formatRelativeDate, getExpiryStatus, inferCategory, normalizeBarcode, playBeep, vibrate } =
+    OM.utils;
 
 const ui = {
   tab: 'stock', // 'stock' | 'shopping' | 'history' | 'settings'
   shoppingSubTab: 'todo', // 'todo' | 'in_cart'
   stockSearch: '',
-  stockFilter: 'all', // 'all' | 'low' | category
+  stockFilter: 'all', // 'all' | 'low' | 'expiring' | category
   scannerOpen: false,
   scannerMode: 'consume', // 'consume' | 'cart' | 'add'
   scannerReturnToProductModal: false,
   lastScanResult: null,
   lastConsumeUndo: null,
+  manualCat: {
+    quickShop: false,
+    productModal: false,
+    scanConfirm: false,
+  },
 };
 
 const mainEl = document.getElementById('main-content');
@@ -166,15 +173,35 @@ function renderThumb(item, catMeta) {
 
 function renderStockView() {
   const state = getState();
+  const showExpiry = Boolean(state.settings.showExpiryDates);
   const totalPieces = state.products.reduce((acc, p) => acc + p.stock_qty, 0);
   const lowCount = state.products.filter((p) => p.stock_qty <= p.min_stock).length;
   const cartCount = state.shoppingItems.filter((s) => s.status === 'in_cart').length;
+  const expiringCount = showExpiry
+    ? state.products.filter((p) => {
+        if (p.stock_qty <= 0) return false;
+        const exp = getExpiryStatus(p.expiry_date);
+        return exp && (exp.state === 'expired' || exp.state === 'soon');
+      }).length
+    : 0;
 
   const query = ui.stockSearch.trim().toLowerCase();
   const filtered = state.products
     .filter((p) => {
       if (ui.stockFilter === 'low' && p.stock_qty > p.min_stock) return false;
-      if (ui.stockFilter !== 'all' && ui.stockFilter !== 'low' && p.category !== ui.stockFilter) return false;
+      if (ui.stockFilter === 'expiring') {
+        if (p.stock_qty <= 0) return false;
+        const exp = getExpiryStatus(p.expiry_date);
+        if (!exp || (exp.state !== 'expired' && exp.state !== 'soon')) return false;
+      }
+      if (
+        ui.stockFilter !== 'all' &&
+        ui.stockFilter !== 'low' &&
+        ui.stockFilter !== 'expiring' &&
+        p.category !== ui.stockFilter
+      ) {
+        return false;
+      }
       if (query) {
         const hay = `${p.name} ${p.brand} ${p.category} ${p.barcode || ''}`.toLowerCase();
         if (!hay.includes(query)) return false;
@@ -191,6 +218,11 @@ function renderStockView() {
   const filterChips = [
     `<button class="chip-btn ${ui.stockFilter === 'all' ? 'active' : ''}" data-stock-filter="all" type="button">Tous (${state.products.length})</button>`,
     `<button class="chip-btn ${ui.stockFilter === 'low' ? 'active' : ''}" data-stock-filter="low" type="button">⚠️ Stock bas (${lowCount})</button>`,
+    ...(showExpiry && expiringCount > 0
+      ? [
+          `<button class="chip-btn ${ui.stockFilter === 'expiring' ? 'active' : ''}" data-stock-filter="expiring" type="button">⏰ À consommer vite (${expiringCount})</button>`,
+        ]
+      : []),
     ...CATEGORIES.map(
       (c) =>
         `<button class="chip-btn ${ui.stockFilter === c.id ? 'active' : ''}" data-stock-filter="${escapeHtml(
@@ -241,8 +273,13 @@ function renderStockView() {
                         : ''
                   }
                   ${
-                    state.settings.showExpiryDates && p.expiry_date
-                      ? `<span class="stock-badge expiry">DLC ${escapeHtml(p.expiry_date)}</span>`
+                    showExpiry && p.expiry_date
+                      ? (() => {
+                          const exp = getExpiryStatus(p.expiry_date);
+                          if (!exp) return '';
+                          const cls = exp.state === 'expired' ? 'expired' : exp.state === 'soon' ? 'soon' : 'expiry';
+                          return `<span class="stock-badge ${cls}">${escapeHtml(exp.label)}</span>`;
+                        })()
                       : ''
                   }
                 </span>
@@ -276,6 +313,15 @@ function renderStockView() {
       <button class="btn btn-consume" data-action="open-scan-consume" type="button">📷 Scanner conso (−1)</button>
       <button class="btn btn-secondary" data-action="new-product" type="button">+ Ajouter</button>
     </div>
+
+    ${
+      showExpiry && expiringCount > 0
+        ? `<div class="banner banner-danger">
+            <span>⏰ <strong>${expiringCount}</strong> produit(s) périmé(s) ou à consommer sous 3 jours.</span>
+            <button class="btn btn-secondary btn-sm" data-stock-filter="expiring" type="button">Voir</button>
+          </div>`
+        : ''
+    }
 
     <div class="search-box">
       <input id="stock-search" type="search" placeholder="Rechercher un produit, une marque, un code..." value="${escapeHtml(
@@ -593,6 +639,7 @@ function renderSettingsView() {
     <section class="section-card">
       <h2>💾 Sauvegarde &amp; Données</h2>
       <div class="btn-row-wrap">
+        <button class="btn btn-secondary" data-action="reclassify-products" type="button">🏷️ Ranger auto les catégories</button>
         <button class="btn btn-secondary" data-action="export-json" type="button">⬇️ Exporter JSON</button>
         <button class="btn btn-secondary" data-action="import-json-trigger" type="button">⬆️ Importer JSON</button>
         <button class="btn btn-secondary" data-action="load-demo" type="button">🧪 Charger produits d'exemple</button>
@@ -641,6 +688,7 @@ function renderActiveView() {
 
 function openProductModal(product = null, prefill = {}) {
   const state = getState();
+  ui.manualCat.productModal = Boolean(product || prefill.category);
   prodCategorySelect.innerHTML = renderCategoryOptions(product?.category || prefill.category || 'Épicerie');
 
   if (product) {
@@ -852,6 +900,8 @@ async function handleScannedBarcode(rawCode) {
   };
 
   const isCart = ui.scannerMode === 'cart';
+  const showScanExpiry = !isCart && getState().settings.showExpiryDates;
+  ui.manualCat.scanConfirm = false;
 
   renderScannerResultCard(`
     <form id="scan-confirm-form" class="modal-form">
@@ -883,6 +933,21 @@ async function handleScannedBarcode(rawCode) {
           </div>
         </label>
       </div>
+      ${
+        showScanExpiry
+          ? `<div class="field">
+              <span>Date de péremption (optionnel)</span>
+              <input id="scan-res-expiry" type="date" value="${escapeHtml(product?.expiry_date || '')}" />
+              <div class="dlc-shortcuts">
+                <button class="chip-btn" data-scan-dlc-days="3" type="button">+3 j</button>
+                <button class="chip-btn" data-scan-dlc-days="7" type="button">+7 j</button>
+                <button class="chip-btn" data-scan-dlc-days="15" type="button">+15 j</button>
+                <button class="chip-btn" data-scan-dlc-days="30" type="button">+1 mois</button>
+                <button class="chip-btn" data-scan-dlc-days="clear" type="button">Effacer</button>
+              </div>
+            </div>`
+          : ''
+      }
       ${
         packSize > 1
           ? `<div class="scan-res-actions">
@@ -1038,6 +1103,12 @@ mainEl.addEventListener('click', (e) => {
     if (res.countItems > 0) {
       showToast(`${res.totalPieces} pièce(s) rangée(s) en stock !`, { variant: 'success' });
     }
+  } else if (action === 'reclassify-products') {
+    const updated = reclassifyAllProducts();
+    showToast(
+      updated > 0 ? `${updated} produit(s) rangé(s) automatiquement !` : 'Tous tes produits sont déjà bien classés',
+      { variant: 'success' }
+    );
   } else if (action === 'load-demo') {
     const count = loadDemoData();
     showToast(count > 0 ? `${count} produits d'exemple ajoutés` : 'Les exemples sont déjà présents', {
@@ -1088,10 +1159,22 @@ mainEl.addEventListener('input', (e) => {
   if (e.target.id === 'stock-search') {
     ui.stockSearch = e.target.value;
     renderActiveView();
+    return;
+  }
+  if (e.target.id === 'quick-shop-name' && !ui.manualCat.quickShop) {
+    const inferred = inferCategory(e.target.value);
+    const catEl = document.getElementById('quick-shop-cat');
+    if (inferred && catEl) {
+      catEl.value = inferred;
+    }
   }
 });
 
 mainEl.addEventListener('change', async (e) => {
+  if (e.target.id === 'quick-shop-cat') {
+    ui.manualCat.quickShop = true;
+    return;
+  }
   if (e.target.id === 'stock-search') {
     ui.stockSearch = e.target.value;
     renderActiveView();
@@ -1139,6 +1222,7 @@ mainEl.addEventListener('submit', async (e) => {
     });
     nameEl.value = '';
     qtyEl.value = '1';
+    ui.manualCat.quickShop = false;
     showToast(`"${name}" ajouté à la liste`, { variant: 'success' });
     return;
   }
@@ -1224,6 +1308,15 @@ scannerResultEl.addEventListener('click', (e) => {
     if (input) input.value = String(parseInt(e.target.dataset.pack, 10) || 1);
     return;
   }
+  const dlcBtn = e.target.closest('[data-scan-dlc-days]');
+  if (dlcBtn) {
+    const expInput = document.getElementById('scan-res-expiry');
+    if (expInput) {
+      const days = dlcBtn.dataset.scanDlcDays;
+      expInput.value = days === 'clear' ? '' : addDaysIso(days);
+    }
+    return;
+  }
 
   const btn = e.target.closest('[data-scan-action]');
   if (!btn) return;
@@ -1282,12 +1375,28 @@ scannerResultEl.addEventListener('click', (e) => {
   }
 });
 
+scannerResultEl.addEventListener('input', (e) => {
+  if (e.target.id === 'scan-res-name' && !ui.manualCat.scanConfirm) {
+    const inferred = inferCategory(e.target.value);
+    const catEl = document.getElementById('scan-res-cat');
+    if (inferred && catEl) catEl.value = inferred;
+  }
+});
+
+scannerResultEl.addEventListener('change', (e) => {
+  if (e.target.id === 'scan-res-cat') {
+    ui.manualCat.scanConfirm = true;
+  }
+});
+
 scannerResultEl.addEventListener('submit', (e) => {
   if (e.target.id !== 'scan-confirm-form') return;
   e.preventDefault();
   const name = document.getElementById('scan-res-name').value.trim();
   const category = document.getElementById('scan-res-cat').value;
   const qty = Math.max(1, parseInt(document.getElementById('scan-res-qty').value, 10) || 1);
+  const scanExpiryInput = document.getElementById('scan-res-expiry');
+  const expiryDate = scanExpiryInput && scanExpiryInput.value ? scanExpiryInput.value : undefined;
   if (!name) return;
 
   const base = ui.lastScanResult || {};
@@ -1317,8 +1426,18 @@ scannerResultEl.addEventListener('submit', (e) => {
   // Mode 'add': Stock direct
   if (base.product_id) {
     const existing = findProductById(base.product_id);
-    if (existing && (existing.name !== name || existing.category !== category)) {
-      upsertProduct({ ...existing, name, category });
+    if (
+      existing &&
+      (existing.name !== name ||
+        existing.category !== category ||
+        (expiryDate !== undefined && existing.expiry_date !== expiryDate))
+    ) {
+      upsertProduct({
+        ...existing,
+        name,
+        category,
+        ...(expiryDate !== undefined ? { expiry_date: expiryDate } : {}),
+      });
     }
     const res = adjustStock(base.product_id, qty, 'purchase');
     showToast(`📥 +${qty} ${res.product.name} en stock (total : ${res.product.stock_qty})`, {
@@ -1335,6 +1454,7 @@ scannerResultEl.addEventListener('submit', (e) => {
         stock_qty: qty,
         min_stock: 1,
         pack_size: base.pack_size || 1,
+        ...(expiryDate !== undefined ? { expiry_date: expiryDate } : {}),
       },
       { logReason: 'purchase' }
     );
@@ -1349,7 +1469,26 @@ scannerResultEl.addEventListener('submit', (e) => {
 // Product modal events
 productCloseBtn.addEventListener('click', closeProductModal);
 productModal.addEventListener('click', (e) => {
-  if (e.target === productModal) closeProductModal();
+  if (e.target === productModal) {
+    closeProductModal();
+    return;
+  }
+  const dlcBtn = e.target.closest('[data-dlc-days]');
+  if (dlcBtn) {
+    const days = dlcBtn.dataset.dlcDays;
+    prodExpiryInput.value = days === 'clear' ? '' : addDaysIso(days);
+  }
+});
+
+prodNameInput.addEventListener('input', () => {
+  if (!ui.manualCat.productModal) {
+    const inferred = inferCategory(`${prodNameInput.value} ${prodBrandInput.value}`);
+    if (inferred) prodCategorySelect.value = inferred;
+  }
+});
+
+prodCategorySelect.addEventListener('change', () => {
+  ui.manualCat.productModal = true;
 });
 
 prodScanBarcodeBtn.addEventListener('click', () => {

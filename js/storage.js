@@ -6,6 +6,7 @@
     decodeBase64UrlJson,
     encodeBase64UrlJson,
     generateId,
+    inferCategory,
     normalizeBarcode,
     normalizeText,
   } = OM.utils;
@@ -1039,6 +1040,24 @@ function exportBackupJson() {
   );
 }
 
+function reclassifyAllProducts() {
+  const now = new Date().toISOString();
+  let updatedCount = 0;
+  state.products = state.products.map((p) => {
+    const inferred = inferCategory(`${p.name} ${p.brand}`);
+    if (inferred && inferred !== p.category) {
+      updatedCount += 1;
+      return { ...p, category: inferred, updated_at: now };
+    }
+    return p;
+  });
+  if (updatedCount > 0) {
+    notifyState();
+    scheduleSync();
+  }
+  return updatedCount;
+}
+
 function importBackupJson(jsonText) {
   const parsed = JSON.parse(jsonText);
   if (!parsed || !Array.isArray(parsed.products)) {
@@ -1083,6 +1102,7 @@ function importBackupJson(jsonText) {
     validateAllCartToStock,
     addLowStockItemsToShopping,
     loadDemoData,
+    reclassifyAllProducts,
     exportBackupJson,
     importBackupJson,
   };
