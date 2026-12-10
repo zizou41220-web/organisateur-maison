@@ -1,0 +1,1089 @@
+(() => {
+  const OM = (window.OM = window.OM || {});
+  const { DEFAULT_SETTINGS, DEFAULT_SUPABASE_CONFIG, DEMO_PRODUCTS } = OM.config;
+  const {
+    debounce,
+    decodeBase64UrlJson,
+    encodeBase64UrlJson,
+    generateId,
+    normalizeBarcode,
+    normalizeText,
+  } = OM.utils;
+
+const STATE_KEY = 'om_state_v1';
+const SUPABASE_CFG_KEY = 'om_supabase_cfg_v1';
+const SUPABASE_ESM_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
+const TABLES = {
+  products: 'organisateur_produits',
+  shoppingItems: 'organisateur_courses',
+  movements: 'organisateur_mouvements',
+};
+
+function createEmptyState() {
+  return {
+    products: [],
+    shoppingItems: [],
+    movements: [],
+    pendingDeletes: {
+      products: [],
+      shoppingItems: [],
+    },
+    settings: { ...DEFAULT_SETTINGS },
+    lastSyncAt: null,
+  };
+}
+
+function loadStateFromDisk() {
+  try {
+    const raw = localStorage.getItem(STATE_KEY);
+    if (!raw) return createEmptyState();
+    const parsed = JSON.parse(raw);
+    return {
+      products: Array.isArray(parsed.products) ? parsed.products : [],
+      shoppingItems: Array.isArray(parsed.shoppingItems) ? parsed.shoppingItems : [],
+      movements: Array.isArray(parsed.movements) ? parsed.movements : [],
+      pendingDeletes: {
+        products: Array.isArray(parsed?.pendingDeletes?.products) ? parsed.pendingDeletes.products : [],
+        shoppingItems: Array.isArray(parsed?.pendingDeletes?.shoppingItems)
+          ? parsed.pendingDeletes.shoppingItems
+          : [],
+      },
+      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      lastSyncAt: parsed.lastSyncAt || null,
+    };
+  } catch {
+    return createEmptyState();
+  }
+}
+
+let state = loadStateFromDisk();
+const stateListeners = new Set();
+const syncListeners = new Set();
+
+let syncState = {
+  status: 'local', // 'local' | 'syncing' | 'synced' | 'offline' | 'error'
+  message: 'Stockage local',
+  lastSyncAt: state.lastSyncAt,
+};
+
+let supabaseClient = null;
+let realtimeChannel = null;
+let syncInFlight = false;
+let syncRequestedAgain = false;
+
+function saveStateToDisk() {
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota warnings
+  }
+}
+
+function notifyState() {
+  saveStateToDisk();
+  for (const fn of stateListeners) {
+    try {
+      fn(state);
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+function setSyncState(patch) {
+  syncState = { ...syncState, ...patch };
+  for (const fn of syncListeners) {
+    try {
+      fn(syncState);
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+const debouncedSync = debounce(() => {
+  if (getSupabaseConfig()) {
+    syncNow().catch(() => {});
+  }
+}, 900);
+
+function scheduleSync() {
+  if (getSupabaseConfig()) {
+    debouncedSync();
+  }
+}
+
+function getState() {
+  return state;
+}
+
+function getSyncState() {
+  return syncState;
+}
+
+function subscribe(fn) {
+  stateListeners.add(fn);
+  return () => stateListeners.delete(fn);
+}
+
+function subscribeSync(fn) {
+  syncListeners.add(fn);
+  return () => syncListeners.delete(fn);
+}
+
+function normalizeSupabaseUrl(rawUrl) {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/\/rest\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+}
+
+function getSupabaseConfig() {
+  try {
+    const raw = localStorage.getItem(SUPABASE_CFG_KEY);
+    if (raw === '__DISCONNECTED__') return null;
+    if (raw) {
+      const cfg = JSON.parse(raw);
+      if (cfg && typeof cfg.url === 'string' && typeof cfg.anonKey === 'string' && cfg.url && cfg.anonKey) {
+        const url = normalizeSupabaseUrl(cfg.url);
+        const anonKey = cfg.anonKey.trim();
+        if (url && anonKey) return { url, anonKey };
+      }
+    }
+    if (DEFAULT_SUPABASE_CONFIG && DEFAULT_SUPABASE_CONFIG.url && DEFAULT_SUPABASE_CONFIG.anonKey) {
+      return {
+        url: normalizeSupabaseUrl(DEFAULT_SUPABASE_CONFIG.url),
+        anonKey: DEFAULT_SUPABASE_CONFIG.anonKey.trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function buildPhoneConfigLink() {
+  if (window.location.protocol === 'file:') return '';
+  const cfg = getSupabaseConfig();
+  if (!cfg) return '';
+  const token = encodeBase64UrlJson(cfg);
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return `${base}#sbcfg=${token}`;
+}
+
+function importConfigFromUrlHash() {
+  try {
+    const hash = window.location.hash || '';
+    const match = hash.match(/sbcfg=([^&]+)/);
+    if (!match) return false;
+    const cfg = decodeBase64UrlJson(match[1]);
+    if (cfg && typeof cfg.url === 'string' && typeof cfg.anonKey === 'string' && cfg.url && cfg.anonKey) {
+      localStorage.setItem(
+        SUPABASE_CFG_KEY,
+        JSON.stringify({ url: normalizeSupabaseUrl(cfg.url), anonKey: cfg.anonKey.trim() })
+      );
+      if (
+        window.location.protocol !== 'file:' &&
+        window.history &&
+        typeof window.history.replaceState === 'function'
+      ) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      } else {
+        window.location.hash = '';
+      }
+      return true;
+    }
+  } catch {
+    // Ignore malformed hash
+  }
+  return false;
+}
+
+function getSupabaseLib() {
+  if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+    throw new Error('Bibliothèque Supabase indisponible (hors-ligne ?)');
+  }
+  return window.supabase;
+}
+
+async function ensureSupabaseClient() {
+  const cfg = getSupabaseConfig();
+  if (!cfg) {
+    supabaseClient = null;
+    return null;
+  }
+  if (supabaseClient && supabaseClient.__cfgUrl === cfg.url && supabaseClient.__cfgKey === cfg.anonKey) {
+    return supabaseClient;
+  }
+  const { createClient } = await getSupabaseLib();
+  const client = createClient(cfg.url, cfg.anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  client.__cfgUrl = cfg.url;
+  client.__cfgKey = cfg.anonKey;
+  supabaseClient = client;
+  return client;
+}
+
+function stopRealtime() {
+  if (realtimeChannel && supabaseClient) {
+    try {
+      supabaseClient.removeChannel(realtimeChannel);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  realtimeChannel = null;
+}
+
+async function startRealtime() {
+  stopRealtime();
+  const client = await ensureSupabaseClient();
+  if (!client || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+
+  const debouncedPull = debounce(() => {
+    if (!syncInFlight) {
+      syncNow({ silent: true }).catch(() => {});
+    }
+  }, 1000);
+
+  realtimeChannel = client
+    .channel('om-household-sync')
+    .on('postgres_changes', { event: '*', schema: 'public', table: TABLES.products }, debouncedPull)
+    .on('postgres_changes', { event: '*', schema: 'public', table: TABLES.shoppingItems }, debouncedPull)
+    .subscribe();
+}
+
+async function testSupabaseConnection(rawUrl, rawAnonKey) {
+  const url = normalizeSupabaseUrl(rawUrl);
+  const anonKey = String(rawAnonKey || '').trim();
+  if (!url || !anonKey) {
+    return { ok: false, message: "Renseigne l'URL du projet et la clé anon." };
+  }
+  try {
+    const parsed = new URL(url);
+    if (!/^https?:$/.test(parsed.protocol)) {
+      return { ok: false, message: "L'URL Supabase doit commencer par https://" };
+    }
+  } catch {
+    return { ok: false, message: "Format d'URL Supabase invalide." };
+  }
+
+  try {
+    const { createClient } = await getSupabaseLib();
+    const client = createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { error } = await client.from(TABLES.products).select('id').limit(1);
+    if (error) {
+      if (/relation .* does not exist|Could not find the table/i.test(error.message)) {
+        return {
+          ok: false,
+          message:
+            'Connexion réussie mais les tables sont absentes : exécute le script supabase/schema.sql dans SQL Editor.',
+        };
+      }
+      return { ok: false, message: `Erreur Supabase : ${error.message}` };
+    }
+    return { ok: true, url, anonKey };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Connexion impossible : ${err && err.message ? err.message : 'erreur réseau'}`,
+    };
+  }
+}
+
+async function saveAndConnectSupabase(rawUrl, rawAnonKey) {
+  const check = await testSupabaseConnection(rawUrl, rawAnonKey);
+  if (!check.ok) {
+    setSyncState({ status: 'error', message: check.message });
+    return check;
+  }
+  localStorage.setItem(SUPABASE_CFG_KEY, JSON.stringify({ url: check.url, anonKey: check.anonKey }));
+  supabaseClient = null;
+  await syncNow();
+  await startRealtime();
+  return { ok: true };
+}
+
+function disconnectSupabase() {
+  stopRealtime();
+  supabaseClient = null;
+  localStorage.setItem(SUPABASE_CFG_KEY, '__DISCONNECTED__');
+  setSyncState({ status: 'local', message: 'Stockage local', lastSyncAt: state.lastSyncAt });
+}
+
+function toTimestamp(iso) {
+  const t = Date.parse(iso || '');
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function cleanProductRow(p) {
+  const now = new Date().toISOString();
+  return {
+    id: p.id || generateId(),
+    barcode: normalizeBarcode(p.barcode),
+    name: String(p.name || 'Article sans nom').trim(),
+    brand: String(p.brand || '').trim(),
+    category: String(p.category || 'Épicerie').trim() || 'Épicerie',
+    image_url: String(p.image_url || '').trim(),
+    stock_qty: Math.max(0, parseInt(p.stock_qty ?? 0, 10) || 0),
+    min_stock: Math.max(0, parseInt(p.min_stock ?? 1, 10) || 0),
+    pack_size: Math.max(1, parseInt(p.pack_size ?? 1, 10) || 1),
+    unit: String(p.unit || 'pièce').trim() || 'pièce',
+    expiry_date: p.expiry_date ? String(p.expiry_date).slice(0, 10) : null,
+    notes: String(p.notes || '').trim(),
+    created_at: p.created_at || now,
+    updated_at: p.updated_at || now,
+  };
+}
+
+function cleanShoppingRow(item) {
+  const now = new Date().toISOString();
+  return {
+    id: item.id || generateId(),
+    product_id: item.product_id || null,
+    barcode: normalizeBarcode(item.barcode),
+    name: String(item.name || 'Article').trim(),
+    brand: String(item.brand || '').trim(),
+    category: String(item.category || 'Épicerie').trim() || 'Épicerie',
+    image_url: String(item.image_url || '').trim(),
+    qty: Math.max(1, parseInt(item.qty ?? 1, 10) || 1),
+    status: item.status === 'in_cart' ? 'in_cart' : 'todo',
+    created_at: item.created_at || now,
+    updated_at: item.updated_at || now,
+  };
+}
+
+function mergeByUpdatedAtAndBarcode(localRows, remoteRows, pendingDeleteIds) {
+  const deletedSet = new Set(pendingDeleteIds || []);
+  const byId = new Map();
+  const byBarcode = new Map();
+
+  for (const r of remoteRows) {
+    if (deletedSet.has(r.id)) continue;
+    const cleaned = cleanProductRow(r);
+    byId.set(cleaned.id, cleaned);
+    if (cleaned.barcode) {
+      byBarcode.set(cleaned.barcode, cleaned.id);
+    }
+  }
+
+  const idRemap = new Map();
+
+  for (const l of localRows) {
+    if (deletedSet.has(l.id)) continue;
+    const cleanedLocal = cleanProductRow(l);
+    let targetId = byId.has(cleanedLocal.id) ? cleanedLocal.id : null;
+
+    if (!targetId && cleanedLocal.barcode && byBarcode.has(cleanedLocal.barcode)) {
+      targetId = byBarcode.get(cleanedLocal.barcode);
+      idRemap.set(cleanedLocal.id, targetId);
+    }
+
+    if (!targetId) {
+      byId.set(cleanedLocal.id, cleanedLocal);
+      if (cleanedLocal.barcode) byBarcode.set(cleanedLocal.barcode, cleanedLocal.id);
+    } else {
+      const existing = byId.get(targetId);
+      if (toTimestamp(cleanedLocal.updated_at) > toTimestamp(existing.updated_at)) {
+        const winner = { ...cleanedLocal, id: targetId };
+        byId.set(targetId, winner);
+      }
+    }
+  }
+
+  return { merged: Array.from(byId.values()), idRemap };
+}
+
+function mergeSimpleById(localRows, remoteRows, pendingDeleteIds, cleaner) {
+  const deletedSet = new Set(pendingDeleteIds || []);
+  const byId = new Map();
+
+  for (const r of remoteRows) {
+    if (deletedSet.has(r.id)) continue;
+    const cleaned = cleaner(r);
+    byId.set(cleaned.id, cleaned);
+  }
+
+  for (const l of localRows) {
+    if (deletedSet.has(l.id)) continue;
+    const cleanedLocal = cleaner(l);
+    const existing = byId.get(cleanedLocal.id);
+    if (!existing || toTimestamp(cleanedLocal.updated_at) > toTimestamp(existing.updated_at)) {
+      byId.set(cleanedLocal.id, cleanedLocal);
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+const PRODUCT_COMPARE_FIELDS = [
+  'barcode',
+  'name',
+  'brand',
+  'category',
+  'image_url',
+  'stock_qty',
+  'min_stock',
+  'pack_size',
+  'unit',
+  'expiry_date',
+  'notes',
+];
+
+const SHOPPING_COMPARE_FIELDS = [
+  'product_id',
+  'barcode',
+  'name',
+  'brand',
+  'category',
+  'image_url',
+  'qty',
+  'status',
+];
+
+function rowsEqual(a, b, fields) {
+  if (!a || !b) return false;
+  for (const f of fields) {
+    if ((a[f] ?? null) !== (b[f] ?? null)) return false;
+  }
+  return true;
+}
+
+function listChanged(prevList, nextList, fields) {
+  if (prevList.length !== nextList.length) return true;
+  const prevById = new Map(prevList.map((item) => [item.id, item]));
+  for (const item of nextList) {
+    const prev = prevById.get(item.id);
+    if (!prev || !rowsEqual(prev, item, fields)) return true;
+  }
+  return false;
+}
+
+function movementsChanged(prevList, nextList) {
+  if (prevList.length !== nextList.length) return true;
+  for (let i = 0; i < nextList.length; i += 1) {
+    if (prevList[i]?.id !== nextList[i]?.id) return true;
+  }
+  return false;
+}
+
+async function syncNow({ silent = false } = {}) {
+  const cfg = getSupabaseConfig();
+  if (!cfg) {
+    setSyncState({ status: 'local', message: 'Stockage local', lastSyncAt: state.lastSyncAt });
+    return { ok: false, localOnly: true };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setSyncState({ status: 'offline', message: 'Hors-ligne (en attente de réseau)', lastSyncAt: state.lastSyncAt });
+    return { ok: false, offline: true };
+  }
+
+  if (syncInFlight) {
+    syncRequestedAgain = true;
+    return { ok: true, queued: true };
+  }
+
+  syncInFlight = true;
+  if (!silent) {
+    setSyncState({ status: 'syncing', message: 'Synchronisation...' });
+  }
+
+  try {
+    const client = await ensureSupabaseClient();
+
+    // 1. Push pending deletes first
+    if (state.pendingDeletes.shoppingItems.length > 0) {
+      const { error } = await client
+        .from(TABLES.shoppingItems)
+        .delete()
+        .in('id', state.pendingDeletes.shoppingItems);
+      if (error) throw error;
+      state.pendingDeletes.shoppingItems = [];
+    }
+
+    if (state.pendingDeletes.products.length > 0) {
+      const { error } = await client.from(TABLES.products).delete().in('id', state.pendingDeletes.products);
+      if (error) throw error;
+      state.pendingDeletes.products = [];
+    }
+
+    // 2. Pull remote products and shopping_items to reconcile before pushing
+    const [prodRes, shopRes, movRes] = await Promise.all([
+      client.from(TABLES.products).select('*'),
+      client.from(TABLES.shoppingItems).select('*'),
+      client.from(TABLES.movements).select('*').order('created_at', { ascending: false }).limit(120),
+    ]);
+
+    if (prodRes.error) throw prodRes.error;
+    if (shopRes.error) throw shopRes.error;
+    if (movRes.error) throw movRes.error;
+
+    const remoteProdById = new Map(
+      (prodRes.data || []).map((r) => {
+        const cleaned = cleanProductRow(r);
+        return [cleaned.id, cleaned];
+      })
+    );
+    const remoteShopById = new Map(
+      (shopRes.data || []).map((r) => {
+        const cleaned = cleanShoppingRow(r);
+        return [cleaned.id, cleaned];
+      })
+    );
+
+    const { merged: mergedProducts, idRemap } = mergeByUpdatedAtAndBarcode(
+      state.products,
+      prodRes.data || [],
+      state.pendingDeletes.products
+    );
+
+    const remappedLocalShopping = state.shoppingItems.map((item) =>
+      item.product_id && idRemap.has(item.product_id)
+        ? { ...item, product_id: idRemap.get(item.product_id) }
+        : item
+    );
+
+    const mergedShopping = mergeSimpleById(
+      remappedLocalShopping,
+      shopRes.data || [],
+      state.pendingDeletes.shoppingItems,
+      cleanShoppingRow
+    );
+
+    // 3. Push only changed/missing products & shopping_items to avoid Realtime feedback loops
+    const productsToPush = mergedProducts.filter((p) => {
+      const remote = remoteProdById.get(p.id);
+      return !remote || !rowsEqual(p, remote, PRODUCT_COMPARE_FIELDS);
+    });
+
+    const shoppingToPush = mergedShopping.filter((s) => {
+      const remote = remoteShopById.get(s.id);
+      return !remote || !rowsEqual(s, remote, SHOPPING_COMPARE_FIELDS);
+    });
+
+    if (productsToPush.length > 0) {
+      const { error } = await client.from(TABLES.products).upsert(productsToPush, { onConflict: 'id' });
+      if (error) throw error;
+    }
+
+    if (shoppingToPush.length > 0) {
+      const { error } = await client.from(TABLES.shoppingItems).upsert(shoppingToPush, { onConflict: 'id' });
+      if (error) throw error;
+    }
+
+    // 4. Push & merge recent movements (append-only by id)
+    const remoteMovIds = new Set((movRes.data || []).map((m) => m.id));
+    const localUnsyncedMovs = state.movements
+      .slice(0, 60)
+      .map((m) => ({
+        id: m.id,
+        product_id: m.product_id && idRemap.has(m.product_id) ? idRemap.get(m.product_id) : m.product_id || null,
+        product_name: m.product_name || 'Article',
+        delta: parseInt(m.delta, 10) || 0,
+        reason: m.reason || 'manual',
+        created_at: m.created_at || new Date().toISOString(),
+      }))
+      .filter((m) => !remoteMovIds.has(m.id));
+
+    if (localUnsyncedMovs.length > 0) {
+      const { error } = await client.from(TABLES.movements).upsert(localUnsyncedMovs, { onConflict: 'id' });
+      if (error) throw error;
+    }
+
+    const movMap = new Map();
+    for (const m of [...(movRes.data || []), ...state.movements]) {
+      if (m && m.id && !movMap.has(m.id)) {
+        movMap.set(m.id, m);
+      }
+    }
+    const mergedMovements = Array.from(movMap.values())
+      .sort((a, b) => toTimestamp(b.created_at) - toTimestamp(a.created_at))
+      .slice(0, 150);
+
+    const dataChanged =
+      listChanged(state.products, mergedProducts, PRODUCT_COMPARE_FIELDS) ||
+      listChanged(state.shoppingItems, mergedShopping, SHOPPING_COMPARE_FIELDS) ||
+      movementsChanged(state.movements, mergedMovements);
+
+    const nowIso = new Date().toISOString();
+    state = {
+      ...state,
+      products: mergedProducts,
+      shoppingItems: mergedShopping,
+      movements: mergedMovements,
+      lastSyncAt: nowIso,
+    };
+
+    if (dataChanged) {
+      notifyState();
+    } else {
+      saveStateToDisk();
+    }
+    setSyncState({ status: 'synced', message: 'Synchronisé', lastSyncAt: nowIso });
+    return { ok: true };
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Erreur de synchronisation';
+    setSyncState({ status: 'error', message: msg });
+    return { ok: false, message: msg };
+  } finally {
+    syncInFlight = false;
+    if (syncRequestedAgain) {
+      syncRequestedAgain = false;
+      syncNow().catch(() => {});
+    }
+  }
+}
+
+async function initStore() {
+  const importedFromHash = importConfigFromUrlHash();
+
+  window.addEventListener('online', () => {
+    if (getSupabaseConfig()) {
+      syncNow().catch(() => {});
+      startRealtime().catch(() => {});
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    if (getSupabaseConfig()) {
+      setSyncState({ status: 'offline', message: 'Hors-ligne (modifications sauvées localement)' });
+    }
+  });
+
+  if (getSupabaseConfig()) {
+    await syncNow();
+    await startRealtime();
+  } else {
+    setSyncState({ status: 'local', message: 'Stockage local', lastSyncAt: state.lastSyncAt });
+  }
+
+  return { importedFromHash };
+}
+
+// --- CRUD & Business Logic ---
+
+function updateSettings(patch) {
+  state = {
+    ...state,
+    settings: { ...state.settings, ...patch },
+  };
+  notifyState();
+}
+
+function findProductById(id) {
+  return state.products.find((p) => p.id === id) || null;
+}
+
+function findProductByBarcode(rawBarcode) {
+  const barcode = normalizeBarcode(rawBarcode);
+  if (!barcode) return null;
+  return state.products.find((p) => p.barcode === barcode) || null;
+}
+
+function findProductByName(name) {
+  const target = normalizeText(name);
+  if (!target) return null;
+  return state.products.find((p) => normalizeText(p.name) === target) || null;
+}
+
+function recordMovement(product, delta, reason) {
+  if (!delta) return;
+  const entry = {
+    id: generateId(),
+    product_id: product ? product.id : null,
+    product_name: product ? product.name : 'Article',
+    delta,
+    reason,
+    created_at: new Date().toISOString(),
+  };
+  state.movements = [entry, ...state.movements].slice(0, 150);
+}
+
+function ensureProductInShoppingListInternal(product) {
+  if (!product) return false;
+  const existing = state.shoppingItems.find(
+    (s) =>
+      s.product_id === product.id ||
+      (product.barcode && s.barcode === product.barcode) ||
+      normalizeText(s.name) === normalizeText(product.name)
+  );
+  if (existing) return false;
+
+  const now = new Date().toISOString();
+  const suggestedQty = Math.max(1, product.min_stock > product.stock_qty ? product.min_stock - product.stock_qty : 1);
+  state.shoppingItems = [
+    cleanShoppingRow({
+      id: generateId(),
+      product_id: product.id,
+      barcode: product.barcode,
+      name: product.name,
+      brand: product.brand,
+      category: product.category,
+      image_url: product.image_url,
+      qty: suggestedQty,
+      status: 'todo',
+      created_at: now,
+      updated_at: now,
+    }),
+    ...state.shoppingItems,
+  ];
+  return true;
+}
+
+function upsertProduct(data, { logReason = null } = {}) {
+  const now = new Date().toISOString();
+  const normBarcode = normalizeBarcode(data.barcode);
+
+  let existing = data.id ? findProductById(data.id) : null;
+  if (!existing && normBarcode) {
+    existing = findProductByBarcode(normBarcode);
+  }
+
+  const prevQty = existing ? existing.stock_qty : 0;
+  const merged = cleanProductRow({
+    ...(existing || {}),
+    ...data,
+    id: existing ? existing.id : data.id || generateId(),
+    barcode: normBarcode,
+    created_at: existing ? existing.created_at : now,
+    updated_at: now,
+  });
+
+  if (existing) {
+    state.products = state.products.map((p) => (p.id === merged.id ? merged : p));
+    if (logReason && merged.stock_qty !== prevQty) {
+      recordMovement(merged, merged.stock_qty - prevQty, logReason);
+    }
+  } else {
+    state.products = [merged, ...state.products];
+    if (merged.stock_qty > 0) {
+      recordMovement(merged, merged.stock_qty, logReason || 'initial');
+    }
+  }
+
+  state.pendingDeletes.products = state.pendingDeletes.products.filter((id) => id !== merged.id);
+  notifyState();
+  scheduleSync();
+  return merged;
+}
+
+function adjustStock(productId, delta, reason = 'manual') {
+  const product = findProductById(productId);
+  if (!product) return null;
+
+  const nextQty = Math.max(0, product.stock_qty + delta);
+  const appliedDelta = nextQty - product.stock_qty;
+  const now = new Date().toISOString();
+
+  const updated = {
+    ...product,
+    stock_qty: nextQty,
+    updated_at: now,
+  };
+
+  state.products = state.products.map((p) => (p.id === productId ? updated : p));
+  if (appliedDelta !== 0) {
+    recordMovement(updated, appliedDelta, reason);
+  }
+
+  let autoAddedToShopping = false;
+  if (appliedDelta < 0 && nextQty <= updated.min_stock && state.settings.autoAddToShopping) {
+    autoAddedToShopping = ensureProductInShoppingListInternal(updated);
+  }
+
+  notifyState();
+  scheduleSync();
+  return { product: updated, appliedDelta, autoAddedToShopping };
+}
+
+function deleteProduct(productId) {
+  state.products = state.products.filter((p) => p.id !== productId);
+  state.shoppingItems = state.shoppingItems.map((item) =>
+    item.product_id === productId ? { ...item, product_id: null, updated_at: new Date().toISOString() } : item
+  );
+  if (!state.pendingDeletes.products.includes(productId)) {
+    state.pendingDeletes.products.push(productId);
+  }
+  notifyState();
+  scheduleSync();
+}
+
+function findShoppingItemMatch({ product_id, barcode, name }) {
+  const normBarcode = normalizeBarcode(barcode);
+  const normName = normalizeText(name);
+  return (
+    state.shoppingItems.find((s) => {
+      if (product_id && s.product_id === product_id) return true;
+      if (normBarcode && s.barcode === normBarcode) return true;
+      if (!normBarcode && normName && normalizeText(s.name) === normName) return true;
+      return false;
+    }) || null
+  );
+}
+
+function addShoppingItem(itemData, { replaceQty = false } = {}) {
+  const now = new Date().toISOString();
+  const normBarcode = normalizeBarcode(itemData.barcode);
+  const targetStatus = itemData.status === 'in_cart' ? 'in_cart' : 'todo';
+  const incomingQty = Math.max(1, parseInt(itemData.qty ?? 1, 10) || 1);
+
+  const existing = findShoppingItemMatch({
+    product_id: itemData.product_id,
+    barcode: normBarcode,
+    name: itemData.name,
+  });
+
+  if (existing) {
+    let nextQty = existing.qty + incomingQty;
+    if (replaceQty) {
+      nextQty = incomingQty;
+    } else if (existing.status === 'todo' && targetStatus === 'in_cart' && itemData.qty) {
+      nextQty = incomingQty;
+    }
+
+    const updated = cleanShoppingRow({
+      ...existing,
+      product_id: itemData.product_id || existing.product_id,
+      barcode: normBarcode || existing.barcode,
+      name: itemData.name || existing.name,
+      brand: itemData.brand || existing.brand,
+      category: itemData.category || existing.category,
+      image_url: itemData.image_url || existing.image_url,
+      qty: nextQty,
+      status: targetStatus === 'in_cart' ? 'in_cart' : existing.status,
+      updated_at: now,
+    });
+
+    state.shoppingItems = state.shoppingItems.map((s) => (s.id === existing.id ? updated : s));
+    notifyState();
+    scheduleSync();
+    return updated;
+  }
+
+  const created = cleanShoppingRow({
+    ...itemData,
+    id: generateId(),
+    barcode: normBarcode,
+    qty: incomingQty,
+    status: targetStatus,
+    created_at: now,
+    updated_at: now,
+  });
+
+  state.shoppingItems = [created, ...state.shoppingItems];
+  state.pendingDeletes.shoppingItems = state.pendingDeletes.shoppingItems.filter((id) => id !== created.id);
+  notifyState();
+  scheduleSync();
+  return created;
+}
+
+function updateShoppingItem(id, patch) {
+  const now = new Date().toISOString();
+  state.shoppingItems = state.shoppingItems.map((item) => {
+    if (item.id !== id) return item;
+    return cleanShoppingRow({
+      ...item,
+      ...patch,
+      qty: Math.max(1, parseInt((patch.qty ?? item.qty) || 1, 10)),
+      updated_at: now,
+    });
+  });
+  notifyState();
+  scheduleSync();
+}
+
+function deleteShoppingItem(id) {
+  state.shoppingItems = state.shoppingItems.filter((item) => item.id !== id);
+  if (!state.pendingDeletes.shoppingItems.includes(id)) {
+    state.pendingDeletes.shoppingItems.push(id);
+  }
+  notifyState();
+  scheduleSync();
+}
+
+function validateCartItemInternal(item) {
+  const now = new Date().toISOString();
+  let product = item.product_id ? findProductById(item.product_id) : null;
+  if (!product && item.barcode) {
+    product = findProductByBarcode(item.barcode);
+  }
+  if (!product && !item.barcode) {
+    product = findProductByName(item.name);
+  }
+
+  if (product) {
+    const updatedProduct = {
+      ...product,
+      stock_qty: product.stock_qty + item.qty,
+      image_url: product.image_url || item.image_url || '',
+      brand: product.brand || item.brand || '',
+      updated_at: now,
+    };
+    state.products = state.products.map((p) => (p.id === product.id ? updatedProduct : p));
+    recordMovement(updatedProduct, item.qty, 'purchase');
+    product = updatedProduct;
+  } else {
+    const createdProduct = cleanProductRow({
+      id: generateId(),
+      barcode: item.barcode,
+      name: item.name,
+      brand: item.brand,
+      category: item.category,
+      image_url: item.image_url,
+      stock_qty: item.qty,
+      min_stock: 1,
+      pack_size: 1,
+      unit: 'pièce',
+      created_at: now,
+      updated_at: now,
+    });
+    state.products = [createdProduct, ...state.products];
+    recordMovement(createdProduct, item.qty, 'purchase');
+    product = createdProduct;
+  }
+
+  state.shoppingItems = state.shoppingItems.filter((s) => s.id !== item.id);
+  if (!state.pendingDeletes.shoppingItems.includes(item.id)) {
+    state.pendingDeletes.shoppingItems.push(item.id);
+  }
+  return product;
+}
+
+function validateCartItemToStock(shoppingItemId) {
+  const item = state.shoppingItems.find((s) => s.id === shoppingItemId);
+  if (!item) return null;
+  const product = validateCartItemInternal(item);
+  notifyState();
+  scheduleSync();
+  return { product, qtyAdded: item.qty };
+}
+
+function validateAllCartToStock() {
+  const cartItems = state.shoppingItems.filter((s) => s.status === 'in_cart');
+  if (cartItems.length === 0) return { countItems: 0, totalPieces: 0 };
+
+  let totalPieces = 0;
+  for (const item of cartItems) {
+    totalPieces += item.qty;
+    validateCartItemInternal(item);
+  }
+
+  notifyState();
+  scheduleSync();
+  return { countItems: cartItems.length, totalPieces };
+}
+
+function addLowStockItemsToShopping() {
+  let addedCount = 0;
+  for (const product of state.products) {
+    if (product.stock_qty <= product.min_stock) {
+      if (ensureProductInShoppingListInternal(product)) {
+        addedCount += 1;
+      }
+    }
+  }
+  if (addedCount > 0) {
+    notifyState();
+    scheduleSync();
+  }
+  return addedCount;
+}
+
+function loadDemoData() {
+  const now = new Date().toISOString();
+  let added = 0;
+  for (const sample of DEMO_PRODUCTS) {
+    const exists = sample.barcode
+      ? findProductByBarcode(sample.barcode)
+      : findProductByName(sample.name);
+    if (exists) continue;
+    const product = cleanProductRow({
+      ...sample,
+      id: generateId(),
+      created_at: now,
+      updated_at: now,
+    });
+    state.products = [product, ...state.products];
+    if (product.stock_qty > 0) {
+      recordMovement(product, product.stock_qty, 'initial');
+    }
+    if (product.stock_qty <= product.min_stock) {
+      ensureProductInShoppingListInternal(product);
+    }
+    added += 1;
+  }
+  if (added > 0) {
+    notifyState();
+    scheduleSync();
+  }
+  return added;
+}
+
+function exportBackupJson() {
+  return JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      version: 1,
+      products: state.products,
+      shoppingItems: state.shoppingItems,
+      movements: state.movements,
+      settings: state.settings,
+    },
+    null,
+    2
+  );
+}
+
+function importBackupJson(jsonText) {
+  const parsed = JSON.parse(jsonText);
+  if (!parsed || !Array.isArray(parsed.products)) {
+    throw new Error('Fichier de sauvegarde invalide.');
+  }
+  state = {
+    products: parsed.products.map(cleanProductRow),
+    shoppingItems: Array.isArray(parsed.shoppingItems) ? parsed.shoppingItems.map(cleanShoppingRow) : [],
+    movements: Array.isArray(parsed.movements) ? parsed.movements.slice(0, 150) : [],
+    pendingDeletes: { products: [], shoppingItems: [] },
+    settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+    lastSyncAt: state.lastSyncAt,
+  };
+  notifyState();
+  scheduleSync();
+}
+
+  OM.storage = {
+    getState,
+    getSyncState,
+    subscribe,
+    subscribeSync,
+    getSupabaseConfig,
+    buildPhoneConfigLink,
+    testSupabaseConnection,
+    saveAndConnectSupabase,
+    disconnectSupabase,
+    syncNow,
+    initStore,
+    updateSettings,
+    findProductById,
+    findProductByBarcode,
+    findProductByName,
+    upsertProduct,
+    adjustStock,
+    deleteProduct,
+    findShoppingItemMatch,
+    addShoppingItem,
+    updateShoppingItem,
+    deleteShoppingItem,
+    validateCartItemToStock,
+    validateAllCartToStock,
+    addLowStockItemsToShopping,
+    loadDemoData,
+    exportBackupJson,
+    importBackupJson,
+  };
+})();
