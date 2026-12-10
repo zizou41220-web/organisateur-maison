@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f766e" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Mon Stock" />
+    <title>Organisateur Maison — Courses & Stock</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icons/icon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+    <script src="./js/config.js" defer></script>
+    <script src="./js/utils.js" defer></script>
+    <script src="./js/openfoodfacts.js" defer></script>
+    <script src="./js/scanner.js" defer></script>
+    <script src="./js/storage.js" defer></script>
+    <script src="./js/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="header-brand">
+          <img src="./icons/icon.svg" alt="" class="header-logo" width="32" height="32" />
+          <div>
+            <h1 class="header-title">Organisateur Maison</h1>
+            <p class="header-subtitle">Courses &amp; Stock</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="header-low-pill" class="pill pill-warn hidden" type="button" title="Produits en stock bas"></button>
+          <button id="header-sync-pill" class="pill pill-sync" type="button" title="État de la synchronisation">
+            <span class="sync-dot"></span>
+            <span id="header-sync-text">Local</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content" aria-live="polite"></main>
+
+      <nav class="bottom-nav" aria-label="Navigation principale">
+        <button class="nav-btn active" data-tab="stock" type="button">
+          <span class="nav-icon" aria-hidden="true">📦</span>
+          <span class="nav-label">Stock</span>
+        </button>
+        <button class="nav-btn" data-tab="shopping" type="button">
+          <span class="nav-icon-wrap">
+            <span class="nav-icon" aria-hidden="true">🛒</span>
+            <span id="nav-shopping-badge" class="nav-badge hidden">0</span>
+          </span>
+          <span class="nav-label">Courses</span>
+        </button>
+        <button id="nav-scan-fab" class="nav-fab" type="button" aria-label="Scanner un code-barres">
+          <span class="nav-fab-icon" aria-hidden="true">📷</span>
+          <span class="nav-fab-label">Scanner</span>
+        </button>
+        <button class="nav-btn" data-tab="history" type="button">
+          <span class="nav-icon" aria-hidden="true">🕘</span>
+          <span class="nav-label">Historique</span>
+        </button>
+        <button class="nav-btn" data-tab="settings" type="button">
+          <span class="nav-icon" aria-hidden="true">⚙️</span>
+          <span class="nav-label">Réglages</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Modal Scanner -->
+    <div id="scanner-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="scanner-modal-title">
+      <div class="modal-sheet modal-sheet-tall">
+        <div class="modal-header">
+          <h2 id="scanner-modal-title" class="modal-title">Scanner un article</h2>
+          <button id="scanner-close-btn" class="icon-btn" type="button" aria-label="Fermer le scanner">✕</button>
+        </div>
+
+        <div class="scanner-modes" role="tablist" aria-label="Mode du scanner">
+          <button class="mode-btn mode-consume" data-scan-mode="consume" type="button">
+            <span>🍽️ Consommer</span>
+            <small>Retirer -1</small>
+          </button>
+          <button class="mode-btn mode-cart" data-scan-mode="cart" type="button">
+            <span>🛒 Caddie</span>
+            <small>En courses</small>
+          </button>
+          <button class="mode-btn mode-add" data-scan-mode="add" type="button">
+            <span>📥 Stock direct</span>
+            <small>À la maison</small>
+          </button>
+        </div>
+
+        <div class="scanner-body">
+          <div id="scanner-camera-box" class="scanner-camera-box">
+            <div id="scanner-reader" class="scanner-reader"></div>
+            <div id="scanner-aim-frame" class="scanner-aim-frame hidden" aria-hidden="true"></div>
+            <div id="scanner-camera-msg" class="scanner-camera-msg hidden"></div>
+          </div>
+
+          <form id="manual-barcode-form" class="manual-barcode-form">
+            <input
+              id="manual-barcode-input"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+              placeholder="Saisir un code-barres (ex: 3017620422003)"
+              aria-label="Code-barres manuel"
+            />
+            <button class="btn btn-secondary" type="submit">Chercher</button>
+          </form>
+
+          <div id="scanner-demo-row" class="scanner-demo-row">
+            <button id="scanner-demo-btn" class="chip-btn" type="button">Tester un code-barres (démo)</button>
+            <button id="scanner-toggle-cam-btn" class="chip-btn" type="button">⏸️ Couper la caméra</button>
+          </div>
+
+          <div id="scanner-result" class="scanner-result hidden"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal Produit (Création / Édition) -->
+    <div id="product-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="product-modal-title">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="product-modal-title" class="modal-title">Produit</h2>
+          <button id="product-close-btn" class="icon-btn" type="button" aria-label="Fermer">✕</button>
+        </div>
+        <form id="product-form" class="modal-form">
+          <input type="hidden" id="prod-id" />
+
+          <label class="field">
+            <span>Nom du produit *</span>
+            <input id="prod-name" type="text" required placeholder="Ex : Lait demi-écrémé 1L" />
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Marque</span>
+              <input id="prod-brand" type="text" placeholder="Ex : Lactel" />
+            </label>
+            <label class="field">
+              <span>Catégorie</span>
+              <select id="prod-category"></select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Code-barres (optionnel)</span>
+            <div class="input-with-btn">
+              <input id="prod-barcode" type="text" inputmode="numeric" placeholder="Laisser vide pour le vrac / frais" />
+              <button id="prod-scan-barcode-btn" class="btn btn-secondary btn-sm" type="button">Scanner</button>
+            </div>
+          </label>
+
+          <div class="field-row field-row-3">
+            <label class="field">
+              <span>En stock</span>
+              <input id="prod-stock" type="number" min="0" step="1" value="1" />
+            </label>
+            <label class="field">
+              <span>Seuil bas</span>
+              <input id="prod-min-stock" type="number" min="0" step="1" value="1" />
+            </label>
+            <label class="field">
+              <span>Pièces / pack</span>
+              <input id="prod-pack-size" type="number" min="1" step="1" value="1" />
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Unité</span>
+              <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
+            </label>
+            <label id="prod-expiry-wrap" class="field">
+              <span>Date de péremption (optionnel)</span>
+              <input id="prod-expiry" type="date" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Note (optionnel)</span>
+            <input id="prod-notes" type="text" placeholder="Ex : Placard du haut, marque habituelle..." />
+          </label>
+
+          <div class="modal-actions">
+            <button id="prod-delete-btn" class="btn btn-danger-outline hidden" type="button">Supprimer</button>
+            <button class="btn btn-primary" type="submit">Enregistrer</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </body>
+</html>
