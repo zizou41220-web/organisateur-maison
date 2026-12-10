@@ -1,0 +1,1420 @@
+(() => {
+  const OM = (window.OM = window.OM || {});
+  const { CATEGORIES, CATEGORY_MAP } = OM.config;
+  const { lookupBarcodeOnline } = OM.openfoodfacts;
+  const { isScannerRunning, pauseScanning, resetScanCooldown, resumeScanning, startScanner, stopScanner } = OM.scanner;
+  const {
+    addLowStockItemsToShopping,
+    addShoppingItem,
+    adjustStock,
+    buildPhoneConfigLink,
+    deleteProduct,
+    deleteShoppingItem,
+    disconnectSupabase,
+    exportBackupJson,
+    findProductByBarcode,
+    findProductById,
+    findShoppingItemMatch,
+    getState,
+    getSupabaseConfig,
+    getSyncState,
+    importBackupJson,
+    initStore,
+    loadDemoData,
+    saveAndConnectSupabase,
+    subscribe,
+    subscribeSync,
+    syncNow,
+    updateSettings,
+    updateShoppingItem,
+    upsertProduct,
+    validateAllCartToStock,
+    validateCartItemToStock,
+  } = OM.storage;
+  const { escapeHtml, formatRelativeDate, normalizeBarcode, playBeep, vibrate } = OM.utils;
+
+const ui = {
+  tab: 'stock', // 'stock' | 'shopping' | 'history' | 'settings'
+  shoppingSubTab: 'todo', // 'todo' | 'in_cart'
+  stockSearch: '',
+  stockFilter: 'all', // 'all' | 'low' | category
+  scannerOpen: false,
+  scannerMode: 'consume', // 'consume' | 'cart' | 'add'
+  scannerReturnToProductModal: false,
+  lastScanResult: null,
+  lastConsumeUndo: null,
+};
+
+const mainEl = document.getElementById('main-content');
+const headerLowPill = document.getElementById('header-low-pill');
+const headerSyncPill = document.getElementById('header-sync-pill');
+const headerSyncText = document.getElementById('header-sync-text');
+const navShoppingBadge = document.getElementById('nav-shopping-badge');
+const toastContainer = document.getElementById('toast-container');
+
+// Scanner modal refs
+const scannerModal = document.getElementById('scanner-modal');
+const scannerCloseBtn = document.getElementById('scanner-close-btn');
+const scannerCameraMsg = document.getElementById('scanner-camera-msg');
+const scannerAimFrame = document.getElementById('scanner-aim-frame');
+const scannerDemoBtn = document.getElementById('scanner-demo-btn');
+const scannerToggleCamBtn = document.getElementById('scanner-toggle-cam-btn');
+const manualBarcodeForm = document.getElementById('manual-barcode-form');
+const manualBarcodeInput = document.getElementById('manual-barcode-input');
+const scannerResultEl = document.getElementById('scanner-result');
+
+// Product modal refs
+const productModal = document.getElementById('product-modal');
+const productCloseBtn = document.getElementById('product-close-btn');
+const productForm = document.getElementById('product-form');
+const prodIdInput = document.getElementById('prod-id');
+const prodNameInput = document.getElementById('prod-name');
+const prodBrandInput = document.getElementById('prod-brand');
+const prodCategorySelect = document.getElementById('prod-category');
+const prodBarcodeInput = document.getElementById('prod-barcode');
+const prodScanBarcodeBtn = document.getElementById('prod-scan-barcode-btn');
+const prodStockInput = document.getElementById('prod-stock');
+const prodMinStockInput = document.getElementById('prod-min-stock');
+const prodPackSizeInput = document.getElementById('prod-pack-size');
+const prodUnitInput = document.getElementById('prod-unit');
+const prodExpiryInput = document.getElementById('prod-expiry');
+const prodExpiryWrap = document.getElementById('prod-expiry-wrap');
+const prodNotesInput = document.getElementById('prod-notes');
+const prodDeleteBtn = document.getElementById('prod-delete-btn');
+const productModalTitle = document.getElementById('product-modal-title');
+
+function showToast(message, { variant = 'default', undoLabel = null, onUndo = null, duration = 3400 } = {}) {
+  const el = document.createElement('div');
+  el.className = `toast ${variant !== 'default' ? `toast-${variant}` : ''}`;
+
+  const span = document.createElement('span');
+  span.textContent = message;
+  el.appendChild(span);
+
+  if (undoLabel && typeof onUndo === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-undo';
+    btn.textContent = undoLabel;
+    btn.addEventListener('click', () => {
+      onUndo();
+      el.remove();
+    });
+    el.appendChild(btn);
+  }
+
+  toastContainer.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+  }, duration);
+}
+
+function getCategoryMeta(catId) {
+  return CATEGORY_MAP[catId] || CATEGORY_MAP['Autres'];
+}
+
+function renderCategoryOptions(selected = 'Épicerie') {
+  return CATEGORIES.map(
+    (c) =>
+      `<option value="${escapeHtml(c.id)}" ${c.id === selected ? 'selected' : ''}>${escapeHtml(
+        `${c.emoji} ${c.label}`
+      )}</option>`
+  ).join('');
+}
+
+function renderHeaderAndNav() {
+  const state = getState();
+  const sync = getSyncState();
+
+  const lowCount = state.products.filter((p) => p.stock_qty <= p.min_stock).length;
+  if (lowCount > 0) {
+    headerLowPill.textContent = `⚠️ ${lowCount} stock bas`;
+    headerLowPill.classList.remove('hidden');
+  } else {
+    headerLowPill.classList.add('hidden');
+  }
+
+  headerSyncPill.dataset.status = sync.status;
+  const labelMap = {
+    local: 'Local',
+    syncing: 'Synchro...',
+    synced: 'Synchronisé',
+    offline: 'Hors-ligne',
+    error: 'Erreur synchro',
+  };
+  headerSyncText.textContent = labelMap[sync.status] || 'Local';
+
+  const shoppingTotal = state.shoppingItems.length;
+  if (shoppingTotal > 0) {
+    navShoppingBadge.textContent = String(shoppingTotal);
+    navShoppingBadge.classList.remove('hidden');
+  } else {
+    navShoppingBadge.classList.add('hidden');
+  }
+
+  document.querySelectorAll('.nav-btn[data-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === ui.tab);
+  });
+}
+
+function renderThumb(item, catMeta) {
+  if (item.image_url) {
+    return `<div class="item-thumb"><img src="${escapeHtml(item.image_url)}" alt="" loading="lazy" /></div>`;
+  }
+  return `<div class="item-thumb" style="background:${escapeHtml(catMeta.bg)}">${escapeHtml(catMeta.emoji)}</div>`;
+}
+
+function renderStockView() {
+  const state = getState();
+  const totalPieces = state.products.reduce((acc, p) => acc + p.stock_qty, 0);
+  const lowCount = state.products.filter((p) => p.stock_qty <= p.min_stock).length;
+  const cartCount = state.shoppingItems.filter((s) => s.status === 'in_cart').length;
+
+  const query = ui.stockSearch.trim().toLowerCase();
+  const filtered = state.products
+    .filter((p) => {
+      if (ui.stockFilter === 'low' && p.stock_qty > p.min_stock) return false;
+      if (ui.stockFilter !== 'all' && ui.stockFilter !== 'low' && p.category !== ui.stockFilter) return false;
+      if (query) {
+        const hay = `${p.name} ${p.brand} ${p.category} ${p.barcode || ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aLow = a.stock_qty <= a.min_stock ? 0 : 1;
+      const bLow = b.stock_qty <= b.min_stock ? 0 : 1;
+      if (aLow !== bLow) return aLow - bLow;
+      return a.name.localeCompare(b.name, 'fr');
+    });
+
+  const filterChips = [
+    `<button class="chip-btn ${ui.stockFilter === 'all' ? 'active' : ''}" data-stock-filter="all" type="button">Tous (${state.products.length})</button>`,
+    `<button class="chip-btn ${ui.stockFilter === 'low' ? 'active' : ''}" data-stock-filter="low" type="button">⚠️ Stock bas (${lowCount})</button>`,
+    ...CATEGORIES.map(
+      (c) =>
+        `<button class="chip-btn ${ui.stockFilter === c.id ? 'active' : ''}" data-stock-filter="${escapeHtml(
+          c.id
+        )}" type="button">${escapeHtml(c.emoji)} ${escapeHtml(c.label)}</button>`
+    ),
+  ].join('');
+
+  const cardsHtml =
+    filtered.length === 0
+      ? `<div class="empty-state">
+          <div class="empty-state-icon">📦</div>
+          <p>${
+            state.products.length === 0
+              ? 'Ton stock est vide pour le moment. Scanne un premier produit ou ajoute des articles manuellement.'
+              : 'Aucun produit ne correspond à ta recherche.'
+          }</p>
+          ${
+            state.products.length === 0
+              ? `<div class="btn-row-wrap">
+                  <button class="btn btn-primary" data-action="open-scan-add" type="button">📷 Scanner un produit</button>
+                  <button class="btn btn-secondary" data-action="load-demo" type="button">Charger des exemples</button>
+                </div>`
+              : ''
+          }
+        </div>`
+      : `<div class="card-list">${filtered
+          .map((p) => {
+            const cat = getCategoryMeta(p.category);
+            const isLow = p.stock_qty <= p.min_stock;
+            const isEmpty = p.stock_qty === 0;
+            const cardCls = isEmpty ? 'is-empty' : isLow ? 'is-low' : '';
+            return `
+            <article class="item-card ${cardCls}">
+              ${renderThumb(p, cat)}
+              <button class="item-info" data-action="edit-product" data-id="${escapeHtml(p.id)}" type="button">
+                <span class="item-name">${escapeHtml(p.name)}</span>
+                <span class="item-meta">
+                  ${p.brand ? `<span>${escapeHtml(p.brand)}</span>` : ''}
+                  <span class="cat-badge" style="background:${escapeHtml(cat.bg)};color:${escapeHtml(
+                    cat.color
+                  )}">${escapeHtml(cat.emoji)} ${escapeHtml(cat.label)}</span>
+                  ${
+                    isEmpty
+                      ? `<span class="stock-badge empty">Épuisé</span>`
+                      : isLow
+                        ? `<span class="stock-badge low">Stock bas (seuil ${p.min_stock})</span>`
+                        : ''
+                  }
+                  ${
+                    state.settings.showExpiryDates && p.expiry_date
+                      ? `<span class="stock-badge expiry">DLC ${escapeHtml(p.expiry_date)}</span>`
+                      : ''
+                  }
+                </span>
+              </button>
+              <div class="stepper">
+                <button class="step-btn" data-action="stock-minus" data-id="${escapeHtml(p.id)}" type="button" aria-label="Retirer 1">−</button>
+                <span class="step-val">${p.stock_qty}</span>
+                <button class="step-btn" data-action="stock-plus" data-id="${escapeHtml(p.id)}" type="button" aria-label="Ajouter 1">+</button>
+              </div>
+            </article>`;
+          })
+          .join('')}</div>`;
+
+  mainEl.innerHTML = `
+    <section class="summary-strip">
+      <button class="summary-card" data-stock-filter="all" type="button">
+        <strong>${totalPieces}</strong>
+        <span>Pièces en stock</span>
+      </button>
+      <button class="summary-card accent-amber" data-stock-filter="low" type="button">
+        <strong>${lowCount}</strong>
+        <span>En stock bas</span>
+      </button>
+      <button class="summary-card accent-teal" data-action="goto-cart" type="button">
+        <strong>${cartCount}</strong>
+        <span>À ranger (caddie)</span>
+      </button>
+    </section>
+
+    <div class="quick-actions-row">
+      <button class="btn btn-consume" data-action="open-scan-consume" type="button">📷 Scanner conso (−1)</button>
+      <button class="btn btn-secondary" data-action="new-product" type="button">+ Ajouter</button>
+    </div>
+
+    <div class="search-box">
+      <input id="stock-search" type="search" placeholder="Rechercher un produit, une marque, un code..." value="${escapeHtml(
+        ui.stockSearch
+      )}" />
+      ${ui.stockSearch ? `<button id="stock-search-clear" class="search-clear" type="button" aria-label="Effacer">✕</button>` : ''}
+    </div>
+
+    <div class="filter-scroll">${filterChips}</div>
+
+    ${cardsHtml}
+  `;
+}
+
+function renderShoppingView() {
+  const state = getState();
+  const todoItems = state.shoppingItems.filter((s) => s.status === 'todo');
+  const cartItems = state.shoppingItems.filter((s) => s.status === 'in_cart');
+
+  const missingLowProducts = state.products.filter(
+    (p) =>
+      p.stock_qty <= p.min_stock &&
+      !findShoppingItemMatch({ product_id: p.id, barcode: p.barcode, name: p.name })
+  );
+
+  const switcherHtml = `
+    <div class="segmented" role="tablist">
+      <button class="seg-btn ${ui.shoppingSubTab === 'todo' ? 'active' : ''}" data-shop-subtab="todo" type="button">
+        📝 Liste de courses <span class="seg-count">${todoItems.length}</span>
+      </button>
+      <button class="seg-btn ${ui.shoppingSubTab === 'in_cart' ? 'active' : ''}" data-shop-subtab="in_cart" type="button">
+        🛒 Mon Caddie <span class="seg-count">${cartItems.length}</span>
+      </button>
+    </div>
+  `;
+
+  if (ui.shoppingSubTab === 'todo') {
+    const lowBanner =
+      missingLowProducts.length > 0
+        ? `<div class="banner">
+            <span>⚠️ <strong>${missingLowProducts.length}</strong> produit(s) en stock bas pas encore sur ta liste.</span>
+            <button class="btn btn-secondary btn-sm" data-action="add-low-to-list" type="button">Tout ajouter</button>
+          </div>`
+        : '';
+
+    const todoListHtml =
+      todoItems.length === 0
+        ? `<div class="empty-state">
+            <div class="empty-state-icon">📝</div>
+            <p>Ta liste de courses est vide. Ajoute des articles ci-dessus ou passe directement en mode scan caddie en magasin.</p>
+          </div>`
+        : `<div class="card-list">${todoItems
+            .map((item) => {
+              const cat = getCategoryMeta(item.category);
+              return `
+              <article class="item-card">
+                ${renderThumb(item, cat)}
+                <div class="item-info">
+                  <span class="item-name">${escapeHtml(item.name)}</span>
+                  <span class="item-meta">
+                    ${item.brand ? `<span>${escapeHtml(item.brand)}</span>` : ''}
+                    <span class="cat-badge" style="background:${escapeHtml(cat.bg)};color:${escapeHtml(
+                      cat.color
+                    )}">${escapeHtml(cat.emoji)} ${escapeHtml(cat.label)}</span>
+                  </span>
+                </div>
+                <div class="stepper">
+                  <button class="step-btn" data-action="shop-minus" data-id="${escapeHtml(item.id)}" type="button">−</button>
+                  <span class="step-val">${item.qty}</span>
+                  <button class="step-btn" data-action="shop-plus" data-id="${escapeHtml(item.id)}" type="button">+</button>
+                </div>
+                <button class="btn btn-primary btn-sm" data-action="move-to-cart" data-id="${escapeHtml(
+                  item.id
+                )}" type="button" title="Mettre dans le caddie">Caddie</button>
+                <button class="icon-btn" data-action="delete-shop" data-id="${escapeHtml(
+                  item.id
+                )}" type="button" aria-label="Supprimer">🗑️</button>
+              </article>`;
+            })
+            .join('')}</div>`;
+
+    mainEl.innerHTML = `
+      ${switcherHtml}
+      ${lowBanner}
+      <button class="btn btn-primary btn-block" data-action="open-scan-cart" type="button">📷 Scanner un article dans le caddie</button>
+      <form id="quick-shop-form" class="quick-add-card">
+        <div class="quick-add-row">
+          <input id="quick-shop-name" type="text" required placeholder="Ajouter un article (ex: Tomates, Pain...)" />
+          <input id="quick-shop-qty" type="number" min="1" step="1" value="1" aria-label="Quantité" />
+        </div>
+        <div class="quick-add-row2">
+          <select id="quick-shop-cat" aria-label="Catégorie">${renderCategoryOptions('Fruits & Légumes')}</select>
+          <button class="btn btn-secondary btn-sm" type="submit">+ À la liste</button>
+        </div>
+      </form>
+      ${todoListHtml}
+    `;
+    return;
+  }
+
+  // Sub-tab: Mon Caddie / Retour Maison
+  const totalPieces = cartItems.reduce((sum, item) => sum + item.qty, 0);
+
+  const cartListHtml =
+    cartItems.length === 0
+      ? `<div class="empty-state">
+          <div class="empty-state-icon">🛒</div>
+          <p>Ton caddie est vide. Pendant tes courses, scanne chaque article mis dans le caddie, puis valide les quantités en arrivant à la maison.</p>
+        </div>`
+      : `<div class="card-list">${cartItems
+          .map((item) => {
+            const cat = getCategoryMeta(item.category);
+            const linkedProduct =
+              (item.product_id && findProductById(item.product_id)) ||
+              (item.barcode && findProductByBarcode(item.barcode));
+            const packSize = linkedProduct && linkedProduct.pack_size > 1 ? linkedProduct.pack_size : 0;
+
+            return `
+            <article class="item-card">
+              ${renderThumb(item, cat)}
+              <div class="item-info">
+                <span class="item-name">${escapeHtml(item.name)}</span>
+                <span class="item-meta">
+                  ${item.brand ? `<span>${escapeHtml(item.brand)}</span>` : ''}
+                  <span class="cat-badge" style="background:${escapeHtml(cat.bg)};color:${escapeHtml(
+                    cat.color
+                  )}">${escapeHtml(cat.emoji)} ${escapeHtml(cat.label)}</span>
+                </span>
+              </div>
+              <div class="cart-item-actions">
+                <div class="cart-item-top-actions">
+                  <div class="stepper">
+                    <button class="step-btn" data-action="shop-minus" data-id="${escapeHtml(item.id)}" type="button">−</button>
+                    <input class="step-input" type="number" min="1" step="1" value="${item.qty}" data-action="cart-qty-input" data-id="${escapeHtml(
+                      item.id
+                    )}" aria-label="Nombre de pièces" />
+                    <button class="step-btn" data-action="shop-plus" data-id="${escapeHtml(item.id)}" type="button">+</button>
+                  </div>
+                  <button class="icon-btn" data-action="delete-shop" data-id="${escapeHtml(
+                    item.id
+                  )}" type="button" aria-label="Retirer du caddie">✕</button>
+                </div>
+                <div class="cart-item-top-actions">
+                  ${
+                    packSize
+                      ? `<button class="chip-btn" data-action="cart-set-pack" data-id="${escapeHtml(
+                          item.id
+                        )}" data-pack="${packSize}" type="button">Pack ×${packSize}</button>`
+                      : ''
+                  }
+                  <button class="btn btn-success btn-sm" data-action="validate-cart-item" data-id="${escapeHtml(
+                    item.id
+                  )}" type="button">✓ En stock</button>
+                </div>
+              </div>
+            </article>`;
+          })
+          .join('')}</div>`;
+
+  const validateAllSticky =
+    cartItems.length > 0
+      ? `<div class="sticky-validate-bar">
+          <button class="btn btn-success btn-block" data-action="validate-all-cart" type="button">
+            ✓ Tout valider en stock (${cartItems.length} article${cartItems.length > 1 ? 's' : ''} / ${totalPieces} pièce${
+              totalPieces > 1 ? 's' : ''
+            })
+          </button>
+        </div>`
+      : '';
+
+  mainEl.innerHTML = `
+    ${switcherHtml}
+    <div class="banner banner-info">
+      <span>🏠 <strong>Retour maison :</strong> vérifie le nombre de pièces de chaque article puis valide pour l'ajouter à ton stock.</span>
+    </div>
+    <button class="btn btn-primary btn-block" data-action="open-scan-cart" type="button">📷 Scanner un article dans le caddie</button>
+    ${cartListHtml}
+    ${validateAllSticky}
+  `;
+}
+
+function renderHistoryView() {
+  const state = getState();
+  const reasonLabel = {
+    purchase: 'Achat validé',
+    scan_consume: 'Consommé (scan)',
+    manual: 'Ajustement',
+    initial: 'Stock initial',
+  };
+
+  const listHtml =
+    state.movements.length === 0
+      ? `<div class="empty-state">
+          <div class="empty-state-icon">🕘</div>
+          <p>Aucun mouvement de stock enregistré pour le moment.</p>
+        </div>`
+      : `<div class="card-list">${state.movements
+          .slice(0, 60)
+          .map((m) => {
+            const isPos = m.delta > 0;
+            return `
+            <div class="history-row">
+              <div>
+                <div class="item-name">${escapeHtml(m.product_name)}</div>
+                <div class="item-meta">
+                  <span>${escapeHtml(reasonLabel[m.reason] || m.reason)}</span>
+                  <span>•</span>
+                  <span>${escapeHtml(formatRelativeDate(m.created_at))}</span>
+                </div>
+              </div>
+              <span class="delta-badge ${isPos ? 'pos' : 'neg'}">${isPos ? `+${m.delta}` : m.delta}</span>
+            </div>`;
+          })
+          .join('')}</div>`;
+
+  mainEl.innerHTML = `
+    <div class="section-card">
+      <h2>Historique des mouvements</h2>
+      <p class="muted-text">Dernières entrées (retour de courses) et sorties (consommation au scan ou manuelle).</p>
+    </div>
+    ${listHtml}
+  `;
+}
+
+function renderSettingsView() {
+  const state = getState();
+  const cfg = getSupabaseConfig();
+  const sync = getSyncState();
+
+  mainEl.innerHTML = `
+    <section class="section-card">
+      <h2>☁️ Synchronisation Smartphone + PC (Supabase)</h2>
+      <p class="muted-text">
+        Connecte un projet gratuit <strong>Supabase</strong> pour partager ton stock et ta liste de courses en temps réel entre ton téléphone et ton PC.
+      </p>
+      <p class="muted-text">
+        État actuel : <strong>${escapeHtml(sync.message)}</strong>${
+          sync.lastSyncAt ? ` (dernier : ${escapeHtml(formatRelativeDate(sync.lastSyncAt))})` : ''
+        }
+      </p>
+
+      <form id="supabase-form" class="modal-form">
+        <label class="field">
+          <span>URL du projet Supabase</span>
+          <input id="sb-url" type="url" placeholder="https://xxxxxxxxxxxx.supabase.co" value="${escapeHtml(
+            cfg ? cfg.url : ''
+          )}" />
+        </label>
+        <label class="field">
+          <span>Clé publique (anon / publishable key)</span>
+          <input id="sb-key" type="password" placeholder="sb_publishable_... ou eyJ..." value="${escapeHtml(cfg ? cfg.anonKey : '')}" />
+        </label>
+        <div class="btn-row-wrap">
+          <button class="btn btn-primary" type="submit">Enregistrer &amp; Synchroniser</button>
+          ${
+            cfg
+              ? `<button class="btn btn-secondary" data-action="sync-now" type="button">🔄 Synchroniser</button>
+                 <button class="btn btn-secondary" data-action="copy-phone-link" type="button">📱 Copier lien smartphone</button>
+                 <button class="btn btn-danger-outline" data-action="disconnect-sb" type="button">Déconnecter</button>`
+              : ''
+          }
+        </div>
+      </form>
+
+      <details class="sql-details">
+        <summary>Comment configurer Supabase en 3 étapes ?</summary>
+        <ol>
+          <li>Crée un projet gratuit sur <strong>supabase.com</strong>.</li>
+          <li>Ouvre <strong>SQL Editor → New query</strong> et exécute le contenu du fichier <code>supabase/schema.sql</code> du dossier.</li>
+          <li>Va dans <strong>Project Settings → API</strong>, copie le <em>Project URL</em> et la clé <em>anon public</em> ci-dessus, puis utilise <strong>« Copier lien smartphone »</strong> pour configurer ton téléphone en 1 clic.</li>
+        </ol>
+      </details>
+    </section>
+
+    <section class="section-card">
+      <h2>⚙️ Préférences</h2>
+      <label class="toggle-row">
+        <div>
+          <strong>Ajout auto à la liste de courses</strong>
+          <small>Ajoute le produit aux courses quand le stock descend sous le seuil bas.</small>
+        </div>
+        <input class="toggle-switch" type="checkbox" data-setting="autoAddToShopping" ${
+          state.settings.autoAddToShopping ? 'checked' : ''
+        } />
+      </label>
+      <label class="toggle-row">
+        <div>
+          <strong>Bip sonore au scan</strong>
+          <small>Émet un petit bip différent selon l'entrée ou la sortie.</small>
+        </div>
+        <input class="toggle-switch" type="checkbox" data-setting="soundEnabled" ${
+          state.settings.soundEnabled ? 'checked' : ''
+        } />
+      </label>
+      <label class="toggle-row">
+        <div>
+          <strong>Vibration au scan</strong>
+          <small>Retour haptique sur smartphone lors de la lecture d'un code-barres.</small>
+        </div>
+        <input class="toggle-switch" type="checkbox" data-setting="vibrateEnabled" ${
+          state.settings.vibrateEnabled ? 'checked' : ''
+        } />
+      </label>
+      <label class="toggle-row">
+        <div>
+          <strong>Afficher les dates de péremption (DLC)</strong>
+          <small>Optionnel : active le champ date sur les fiches produits quand tu voudras l'utiliser.</small>
+        </div>
+        <input class="toggle-switch" type="checkbox" data-setting="showExpiryDates" ${
+          state.settings.showExpiryDates ? 'checked' : ''
+        } />
+      </label>
+    </section>
+
+    <section class="section-card">
+      <h2>💾 Sauvegarde &amp; Données</h2>
+      <div class="btn-row-wrap">
+        <button class="btn btn-secondary" data-action="export-json" type="button">⬇️ Exporter JSON</button>
+        <button class="btn btn-secondary" data-action="import-json-trigger" type="button">⬆️ Importer JSON</button>
+        <button class="btn btn-secondary" data-action="load-demo" type="button">🧪 Charger produits d'exemple</button>
+      </div>
+      <input id="import-json-file" type="file" accept="application/json,.json" class="hidden" />
+    </section>
+  `;
+}
+
+function renderActiveView() {
+  const activeEl = document.activeElement;
+  const activeId = activeEl ? activeEl.id : null;
+  const selectionStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+
+  // Avoid wiping active form inputs while the user is typing in them
+  if (
+    (ui.tab === 'settings' && (activeId === 'sb-url' || activeId === 'sb-key')) ||
+    (activeEl && activeEl.closest && activeEl.closest('#quick-shop-form'))
+  ) {
+    renderHeaderAndNav();
+    return;
+  }
+
+  renderHeaderAndNav();
+  if (ui.tab === 'stock') renderStockView();
+  else if (ui.tab === 'shopping') renderShoppingView();
+  else if (ui.tab === 'history') renderHistoryView();
+  else renderSettingsView();
+
+  if (activeId === 'stock-search') {
+    const searchEl = document.getElementById('stock-search');
+    if (searchEl) {
+      searchEl.focus();
+      if (selectionStart !== null) {
+        try {
+          searchEl.setSelectionRange(selectionStart, selectionStart);
+        } catch {
+          // Ignore cursor restore errors
+        }
+      }
+    }
+  }
+}
+
+// --- Product Modal ---
+
+function openProductModal(product = null, prefill = {}) {
+  const state = getState();
+  prodCategorySelect.innerHTML = renderCategoryOptions(product?.category || prefill.category || 'Épicerie');
+
+  if (product) {
+    productModalTitle.textContent = 'Modifier le produit';
+    prodIdInput.value = product.id;
+    prodNameInput.value = product.name || '';
+    prodBrandInput.value = product.brand || '';
+    prodBarcodeInput.value = product.barcode || '';
+    prodStockInput.value = String(product.stock_qty ?? 0);
+    prodMinStockInput.value = String(product.min_stock ?? 1);
+    prodPackSizeInput.value = String(product.pack_size ?? 1);
+    prodUnitInput.value = product.unit || 'pièce';
+    prodExpiryInput.value = product.expiry_date || '';
+    prodNotesInput.value = product.notes || '';
+    prodDeleteBtn.classList.remove('hidden');
+  } else {
+    productModalTitle.textContent = 'Nouveau produit';
+    prodIdInput.value = '';
+    prodNameInput.value = prefill.name || '';
+    prodBrandInput.value = prefill.brand || '';
+    prodBarcodeInput.value = prefill.barcode || '';
+    prodStockInput.value = String(prefill.stock_qty ?? 1);
+    prodMinStockInput.value = String(prefill.min_stock ?? 1);
+    prodPackSizeInput.value = String(prefill.pack_size ?? 1);
+    prodUnitInput.value = prefill.unit || 'pièce';
+    prodExpiryInput.value = prefill.expiry_date || '';
+    prodNotesInput.value = '';
+    prodDeleteBtn.classList.add('hidden');
+  }
+
+  prodExpiryWrap.classList.toggle('hidden', !state.settings.showExpiryDates && !prodExpiryInput.value);
+  productModal.classList.remove('hidden');
+}
+
+function closeProductModal() {
+  productModal.classList.add('hidden');
+}
+
+// --- Scanner Modal & Logic ---
+
+function updateScannerModeUI() {
+  document.querySelectorAll('.mode-btn[data-scan-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scanMode === ui.scannerMode);
+  });
+}
+
+function renderScannerResultCard(contentHtml) {
+  scannerResultEl.innerHTML = contentHtml;
+  scannerResultEl.classList.remove('hidden');
+}
+
+async function resolveBarcodeInfo(barcode) {
+  const localProduct = findProductByBarcode(barcode);
+  if (localProduct) {
+    return { source: 'local', product: localProduct, barcode };
+  }
+  const online = await lookupBarcodeOnline(barcode);
+  return { source: online.found ? 'openfoodfacts' : 'unknown', online, barcode };
+}
+
+async function handleScannedBarcode(rawCode) {
+  const barcode = normalizeBarcode(rawCode);
+  if (!barcode) return;
+
+  const settings = getState().settings;
+
+  // Special case: scanning barcode directly into the Product form
+  if (ui.scannerReturnToProductModal) {
+    playBeep('success', settings.soundEnabled);
+    vibrate(40, settings.vibrateEnabled);
+    await closeScannerModal();
+    prodBarcodeInput.value = barcode;
+    if (!prodNameInput.value.trim()) {
+      const online = await lookupBarcodeOnline(barcode);
+      if (online.found) {
+        prodNameInput.value = online.name;
+        if (!prodBrandInput.value) prodBrandInput.value = online.brand;
+        prodCategorySelect.value = online.category;
+        prodPackSizeInput.value = String(online.pack_size || 1);
+        showToast(`Produit trouvé : ${online.name}`, { variant: 'success' });
+      }
+    }
+    productModal.classList.remove('hidden');
+    return;
+  }
+
+  renderScannerResultCard(`<p class="muted-text">Recherche du code <strong>${escapeHtml(barcode)}</strong>...</p>`);
+  pauseScanning();
+
+  const info = await resolveBarcodeInfo(barcode);
+
+  if (ui.scannerMode === 'consume') {
+    if (info.source === 'local') {
+      const product = info.product;
+      if (product.stock_qty > 0) {
+        const res = adjustStock(product.id, -1, 'scan_consume');
+        playBeep('consume', settings.soundEnabled);
+        vibrate([40, 40, 40], settings.vibrateEnabled);
+
+        const remaining = res.product.stock_qty;
+        const undoId = product.id;
+        ui.lastConsumeUndo = { productId: undoId, name: product.name };
+
+        renderScannerResultCard(`
+          <div class="scan-res-header">
+            ${renderThumb(res.product, getCategoryMeta(res.product.category))}
+            <div>
+              <div class="item-name">✅ −1 ${escapeHtml(res.product.name)}</div>
+              <div class="item-meta">
+                <span>Stock restant : <strong>${remaining}</strong></span>
+                ${res.autoAddedToShopping ? '<span class="stock-badge low">Ajouté aux courses</span>' : ''}
+              </div>
+            </div>
+          </div>
+          <div class="scan-res-actions">
+            ${
+              remaining > 0
+                ? `<button class="btn btn-consume btn-sm" data-scan-action="consume-again" data-id="${escapeHtml(
+                    product.id
+                  )}" type="button">−1 encore</button>`
+                : ''
+            }
+            <button class="btn btn-secondary btn-sm" data-scan-action="undo-consume" data-id="${escapeHtml(
+              product.id
+            )}" type="button">↩ Annuler</button>
+            <button class="btn btn-primary btn-sm" data-scan-action="scan-next" type="button">📷 Scanner suivant</button>
+          </div>
+        `);
+      } else {
+        playBeep('error', settings.soundEnabled);
+        vibrate(100, settings.vibrateEnabled);
+        renderScannerResultCard(`
+          <div class="item-name">⚠️ ${escapeHtml(product.name)} est à 0 en stock</div>
+          <p class="muted-text">Code ${escapeHtml(barcode)}</p>
+          <div class="scan-res-actions">
+            <button class="btn btn-primary btn-sm" data-scan-action="add-to-todo" data-id="${escapeHtml(
+              product.id
+            )}" type="button">📝 Ajouter aux courses</button>
+            <button class="btn btn-secondary btn-sm" data-scan-action="quick-plus-1" data-id="${escapeHtml(
+              product.id
+            )}" type="button">+1 au stock</button>
+            <button class="btn btn-secondary btn-sm" data-scan-action="scan-next" type="button">📷 Scanner suivant</button>
+          </div>
+        `);
+      }
+      return;
+    }
+
+    // Unknown in local stock during consume mode -> propose creating or adding to shopping list
+    playBeep('error', settings.soundEnabled);
+    const suggestedName = info.online?.name || '';
+    const suggestedBrand = info.online?.brand || '';
+    const suggestedCat = info.online?.category || 'Épicerie';
+    const suggestedImg = info.online?.image_url || '';
+
+    renderScannerResultCard(`
+      <div class="item-name">${
+        suggestedName ? `🔍 ${escapeHtml(suggestedName)}` : `❓ Produit inconnu (${escapeHtml(barcode)})`
+      }</div>
+      <p class="muted-text">Ce produit n'est pas encore dans ton stock.</p>
+      <div class="scan-res-actions">
+        <button class="btn btn-primary btn-sm" data-scan-action="switch-to-add" type="button">📥 Créer en stock</button>
+        <button class="btn btn-secondary btn-sm" data-scan-action="switch-to-cart" type="button">🛒 Mettre au caddie</button>
+        <button class="btn btn-secondary btn-sm" data-scan-action="scan-next" type="button">📷 Scanner suivant</button>
+      </div>
+    `);
+    ui.lastScanResult = {
+      barcode,
+      name: suggestedName,
+      brand: suggestedBrand,
+      category: suggestedCat,
+      image_url: suggestedImg,
+      pack_size: info.online?.pack_size || 1,
+    };
+    return;
+  }
+
+  // Modes: 'cart' (courses) or 'add' (stock direct)
+  playBeep('success', settings.soundEnabled);
+  vibrate(45, settings.vibrateEnabled);
+
+  const product = info.product || null;
+  const existingShop = findShoppingItemMatch({
+    product_id: product?.id,
+    barcode,
+    name: info.online?.name || '',
+  });
+
+  const name = product?.name || info.online?.name || '';
+  const brand = product?.brand || info.online?.brand || '';
+  const category = product?.category || info.online?.category || 'Épicerie';
+  const image_url = product?.image_url || info.online?.image_url || '';
+  const packSize = product?.pack_size || info.online?.pack_size || 1;
+  const defaultQty =
+    ui.scannerMode === 'cart' && existingShop && existingShop.status === 'todo'
+      ? existingShop.qty
+      : ui.scannerMode === 'add' && packSize > 1
+        ? packSize
+        : 1;
+
+  ui.lastScanResult = {
+    product_id: product?.id || null,
+    barcode,
+    name,
+    brand,
+    category,
+    image_url,
+    pack_size: packSize,
+  };
+
+  const isCart = ui.scannerMode === 'cart';
+
+  renderScannerResultCard(`
+    <form id="scan-confirm-form" class="modal-form">
+      <div class="item-meta">
+        <span>Code : <strong>${escapeHtml(barcode)}</strong></span>
+        ${
+          info.source === 'local'
+            ? '<span class="stock-badge expiry">Déjà dans ton catalogue</span>'
+            : info.source === 'openfoodfacts'
+              ? '<span class="stock-badge expiry">Trouvé via Open Food Facts</span>'
+              : '<span class="stock-badge low">Nouveau produit à nommer</span>'
+        }
+      </div>
+      <label class="field">
+        <span>Nom du produit *</span>
+        <input id="scan-res-name" type="text" required value="${escapeHtml(name)}" placeholder="Nom de l'article..." />
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Catégorie</span>
+          <select id="scan-res-cat">${renderCategoryOptions(category)}</select>
+        </label>
+        <label class="field">
+          <span>Quantité (${isCart ? 'caddie' : 'pièces'})</span>
+          <div class="stepper">
+            <button class="step-btn" id="scan-qty-minus" type="button">−</button>
+            <input class="step-input" id="scan-res-qty" type="number" min="1" step="1" value="${defaultQty}" />
+            <button class="step-btn" id="scan-qty-plus" type="button">+</button>
+          </div>
+        </label>
+      </div>
+      ${
+        packSize > 1
+          ? `<div class="scan-res-actions">
+              <button class="chip-btn" id="scan-pack-btn" data-pack="${packSize}" type="button">Pack de ${packSize} pièces</button>
+            </div>`
+          : ''
+      }
+      <button class="btn ${isCart ? 'btn-primary' : 'btn-success'} btn-block" type="submit">
+        ${isCart ? '🛒 Ajouter au caddie' : '📥 Ajouter au stock'}
+      </button>
+    </form>
+  `);
+}
+
+async function startCameraInModal() {
+  scannerCameraMsg.classList.add('hidden');
+  scannerAimFrame.classList.add('hidden');
+  scannerToggleCamBtn.textContent = '⏸️ Couper la caméra';
+  const started = await startScanner(
+    'scanner-reader',
+    (code) => {
+      handleScannedBarcode(code);
+    },
+    (errMsg) => {
+      scannerAimFrame.classList.add('hidden');
+      scannerCameraMsg.textContent = errMsg;
+      scannerCameraMsg.classList.remove('hidden');
+      scannerToggleCamBtn.textContent = '📷 Activer la caméra';
+    }
+  );
+  if (started) {
+    scannerAimFrame.classList.remove('hidden');
+    scannerToggleCamBtn.textContent = '⏸️ Couper la caméra';
+  } else {
+    scannerAimFrame.classList.add('hidden');
+    scannerToggleCamBtn.textContent = '📷 Activer la caméra';
+  }
+}
+
+async function openScannerModal(mode = 'consume', { returnToProductModal = false } = {}) {
+  ui.scannerMode = mode;
+  ui.scannerOpen = true;
+  ui.scannerReturnToProductModal = returnToProductModal;
+  updateScannerModeUI();
+  scannerResultEl.classList.add('hidden');
+  scannerResultEl.innerHTML = '';
+  manualBarcodeInput.value = '';
+  scannerModal.classList.remove('hidden');
+  resetScanCooldown();
+  resumeScanning();
+  await startCameraInModal();
+}
+
+async function closeScannerModal() {
+  ui.scannerOpen = false;
+  scannerAimFrame.classList.add('hidden');
+  await stopScanner();
+  scannerModal.classList.add('hidden');
+}
+
+// --- Event Delegation ---
+
+document.querySelectorAll('.nav-btn[data-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    ui.tab = btn.dataset.tab;
+    renderActiveView();
+  });
+});
+
+document.getElementById('nav-scan-fab').addEventListener('click', () => {
+  const defaultMode = ui.tab === 'shopping' ? 'cart' : 'consume';
+  openScannerModal(defaultMode);
+});
+
+headerSyncPill.addEventListener('click', () => {
+  ui.tab = 'settings';
+  renderActiveView();
+});
+
+headerLowPill.addEventListener('click', () => {
+  ui.tab = 'stock';
+  ui.stockFilter = 'low';
+  renderActiveView();
+});
+
+mainEl.addEventListener('click', (e) => {
+  const filterBtn = e.target.closest('[data-stock-filter]');
+  if (filterBtn) {
+    ui.stockFilter = filterBtn.dataset.stockFilter;
+    renderActiveView();
+    return;
+  }
+
+  const subTabBtn = e.target.closest('[data-shop-subtab]');
+  if (subTabBtn) {
+    ui.shoppingSubTab = subTabBtn.dataset.shopSubtab;
+    renderActiveView();
+    return;
+  }
+
+  const actionBtn = e.target.closest('[data-action]');
+  if (!actionBtn) return;
+
+  const action = actionBtn.dataset.action;
+  const id = actionBtn.dataset.id;
+
+  if (action === 'stock-minus') {
+    const res = adjustStock(id, -1, 'manual');
+    if (res && res.autoAddedToShopping) {
+      showToast(`"${res.product.name}" ajouté à ta liste de courses`, { variant: 'warn' });
+    }
+  } else if (action === 'stock-plus') {
+    adjustStock(id, 1, 'manual');
+  } else if (action === 'edit-product') {
+    const product = findProductById(id);
+    if (product) openProductModal(product);
+  } else if (action === 'new-product') {
+    openProductModal(null);
+  } else if (action === 'open-scan-consume') {
+    openScannerModal('consume');
+  } else if (action === 'open-scan-add') {
+    openScannerModal('add');
+  } else if (action === 'open-scan-cart') {
+    openScannerModal('cart');
+  } else if (action === 'goto-cart') {
+    ui.tab = 'shopping';
+    ui.shoppingSubTab = 'in_cart';
+    renderActiveView();
+  } else if (action === 'add-low-to-list') {
+    const added = addLowStockItemsToShopping();
+    showToast(`${added} produit(s) ajouté(s) à la liste de courses`, { variant: 'success' });
+  } else if (action === 'shop-minus') {
+    const item = getState().shoppingItems.find((s) => s.id === id);
+    if (item && item.qty > 1) updateShoppingItem(id, { qty: item.qty - 1 });
+  } else if (action === 'shop-plus') {
+    const item = getState().shoppingItems.find((s) => s.id === id);
+    if (item) updateShoppingItem(id, { qty: item.qty + 1 });
+  } else if (action === 'move-to-cart') {
+    updateShoppingItem(id, { status: 'in_cart' });
+    showToast('Déplacé dans Mon Caddie', { variant: 'success' });
+  } else if (action === 'delete-shop') {
+    deleteShoppingItem(id);
+  } else if (action === 'cart-set-pack') {
+    const pack = parseInt(actionBtn.dataset.pack, 10) || 1;
+    updateShoppingItem(id, { qty: pack });
+  } else if (action === 'validate-cart-item') {
+    const res = validateCartItemToStock(id);
+    if (res) {
+      showToast(`+${res.qtyAdded} ${res.product.name} mis en stock !`, { variant: 'success' });
+    }
+  } else if (action === 'validate-all-cart') {
+    const res = validateAllCartToStock();
+    if (res.countItems > 0) {
+      showToast(`${res.totalPieces} pièce(s) rangée(s) en stock !`, { variant: 'success' });
+    }
+  } else if (action === 'load-demo') {
+    const count = loadDemoData();
+    showToast(count > 0 ? `${count} produits d'exemple ajoutés` : 'Les exemples sont déjà présents', {
+      variant: 'success',
+    });
+  } else if (action === 'sync-now') {
+    syncNow().then((r) => {
+      if (r.ok) showToast('Synchronisation terminée', { variant: 'success' });
+      else if (r.message) showToast(r.message, { variant: 'error' });
+    });
+  } else if (action === 'disconnect-sb') {
+    disconnectSupabase();
+    showToast('Synchronisation Supabase déconnectée');
+    renderActiveView();
+  } else if (action === 'copy-phone-link') {
+    const link = buildPhoneConfigLink();
+    if (!link) {
+      showToast(
+        "Déploie d'abord le dossier en HTTPS (ex: Netlify Drop) pour générer le lien smartphone. Supabase est déjà pré-configuré !",
+        { duration: 4800 }
+      );
+    } else if (navigator.clipboard) {
+      navigator.clipboard
+        .writeText(link)
+        .then(() => showToast('Lien de config copié ! Ouvre-le sur ton téléphone.', { variant: 'success' }))
+        .catch(() => prompt('Copie ce lien pour ton smartphone :', link));
+    } else {
+      prompt('Copie ce lien pour ton smartphone :', link);
+    }
+  } else if (action === 'export-json') {
+    const blob = new Blob([exportBackupJson()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `organisateur-maison-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } else if (action === 'import-json-trigger') {
+    const fileInput = document.getElementById('import-json-file');
+    if (fileInput) fileInput.click();
+  } else if (action === 'stock-search-clear') {
+    ui.stockSearch = '';
+    renderActiveView();
+  }
+});
+
+mainEl.addEventListener('input', (e) => {
+  if (e.target.id === 'stock-search') {
+    ui.stockSearch = e.target.value;
+    renderActiveView();
+  }
+});
+
+mainEl.addEventListener('change', async (e) => {
+  if (e.target.id === 'stock-search') {
+    ui.stockSearch = e.target.value;
+    renderActiveView();
+    return;
+  }
+
+  if (e.target.dataset.action === 'cart-qty-input') {
+    const id = e.target.dataset.id;
+    const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+    updateShoppingItem(id, { qty: val });
+    return;
+  }
+
+  if (e.target.dataset.setting) {
+    const key = e.target.dataset.setting;
+    updateSettings({ [key]: Boolean(e.target.checked) });
+    return;
+  }
+
+  if (e.target.id === 'import-json-file' && e.target.files && e.target.files[0]) {
+    try {
+      const text = await e.target.files[0].text();
+      importBackupJson(text);
+      showToast('Sauvegarde importée avec succès', { variant: 'success' });
+    } catch (err) {
+      showToast(err.message || "Échec de l'import JSON", { variant: 'error' });
+    }
+  }
+});
+
+mainEl.addEventListener('submit', async (e) => {
+  if (e.target.id === 'quick-shop-form') {
+    e.preventDefault();
+    const nameEl = document.getElementById('quick-shop-name');
+    const qtyEl = document.getElementById('quick-shop-qty');
+    const catEl = document.getElementById('quick-shop-cat');
+    const name = nameEl.value.trim();
+    if (!name) return;
+
+    addShoppingItem({
+      name,
+      qty: Math.max(1, parseInt(qtyEl.value, 10) || 1),
+      category: catEl.value,
+      status: 'todo',
+    });
+    nameEl.value = '';
+    qtyEl.value = '1';
+    showToast(`"${name}" ajouté à la liste`, { variant: 'success' });
+    return;
+  }
+
+  if (e.target.id === 'supabase-form') {
+    e.preventDefault();
+    const url = document.getElementById('sb-url').value;
+    const key = document.getElementById('sb-key').value;
+    showToast('Test de connexion Supabase...');
+    const res = await saveAndConnectSupabase(url, key);
+    if (res.ok) {
+      showToast('Supabase connecté et synchronisé !', { variant: 'success' });
+      renderActiveView();
+    } else {
+      showToast(res.message, { variant: 'error', duration: 5200 });
+    }
+  }
+});
+
+mainEl.addEventListener('click', (e) => {
+  if (e.target.id === 'stock-search-clear') {
+    ui.stockSearch = '';
+    renderActiveView();
+  }
+});
+
+// Scanner modal events
+scannerCloseBtn.addEventListener('click', closeScannerModal);
+scannerModal.addEventListener('click', (e) => {
+  if (e.target === scannerModal) closeScannerModal();
+});
+
+document.querySelectorAll('.mode-btn[data-scan-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    ui.scannerMode = btn.dataset.scanMode;
+    ui.scannerReturnToProductModal = false;
+    updateScannerModeUI();
+    scannerResultEl.classList.add('hidden');
+    resetScanCooldown();
+    resumeScanning();
+  });
+});
+
+manualBarcodeForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = normalizeBarcode(manualBarcodeInput.value);
+  if (code) handleScannedBarcode(code);
+});
+
+scannerDemoBtn.addEventListener('click', () => {
+  const sampleCodes = ['3017620422003', '3274080005003', '3038350013705', '3029330003533'];
+  const code = sampleCodes[Math.floor(Math.random() * sampleCodes.length)];
+  manualBarcodeInput.value = code;
+  handleScannedBarcode(code);
+});
+
+scannerToggleCamBtn.addEventListener('click', async () => {
+  if (isScannerRunning()) {
+    await stopScanner();
+    scannerAimFrame.classList.add('hidden');
+    scannerCameraMsg.textContent =
+      'Caméra en pause. Saisis un code-barres ci-dessus ou réactive la caméra.';
+    scannerCameraMsg.classList.remove('hidden');
+    scannerToggleCamBtn.textContent = '📷 Activer la caméra';
+  } else {
+    await startCameraInModal();
+  }
+});
+
+scannerResultEl.addEventListener('click', (e) => {
+  if (e.target.id === 'scan-qty-minus') {
+    const input = document.getElementById('scan-res-qty');
+    if (input) input.value = String(Math.max(1, (parseInt(input.value, 10) || 1) - 1));
+    return;
+  }
+  if (e.target.id === 'scan-qty-plus') {
+    const input = document.getElementById('scan-res-qty');
+    if (input) input.value = String((parseInt(input.value, 10) || 1) + 1);
+    return;
+  }
+  if (e.target.id === 'scan-pack-btn') {
+    const input = document.getElementById('scan-res-qty');
+    if (input) input.value = String(parseInt(e.target.dataset.pack, 10) || 1);
+    return;
+  }
+
+  const btn = e.target.closest('[data-scan-action]');
+  if (!btn) return;
+  const act = btn.dataset.scanAction;
+  const id = btn.dataset.id;
+
+  if (act === 'consume-again') {
+    const p = findProductById(id);
+    if (p && p.barcode) {
+      resetScanCooldown();
+      resumeScanning();
+      handleScannedBarcode(p.barcode);
+    }
+  } else if (act === 'undo-consume') {
+    adjustStock(id, 1, 'manual');
+    showToast('Consommation annulée (+1)', { variant: 'success' });
+    scannerResultEl.classList.add('hidden');
+    resetScanCooldown();
+    resumeScanning();
+  } else if (act === 'scan-next') {
+    scannerResultEl.classList.add('hidden');
+    resetScanCooldown();
+    resumeScanning();
+  } else if (act === 'add-to-todo') {
+    const p = findProductById(id);
+    if (p) {
+      addShoppingItem({
+        product_id: p.id,
+        barcode: p.barcode,
+        name: p.name,
+        brand: p.brand,
+        category: p.category,
+        image_url: p.image_url,
+        qty: 1,
+        status: 'todo',
+      });
+      showToast(`"${p.name}" ajouté à la liste de courses`, { variant: 'success' });
+      scannerResultEl.classList.add('hidden');
+      resetScanCooldown();
+      resumeScanning();
+    }
+  } else if (act === 'quick-plus-1') {
+    const res = adjustStock(id, 1, 'manual');
+    if (res) {
+      showToast(`+1 ${res.product.name} en stock`, { variant: 'success' });
+      scannerResultEl.classList.add('hidden');
+      resetScanCooldown();
+      resumeScanning();
+    }
+  } else if (act === 'switch-to-add' || act === 'switch-to-cart') {
+    ui.scannerMode = act === 'switch-to-cart' ? 'cart' : 'add';
+    updateScannerModeUI();
+    if (ui.lastScanResult && ui.lastScanResult.barcode) {
+      handleScannedBarcode(ui.lastScanResult.barcode);
+    }
+  }
+});
+
+scannerResultEl.addEventListener('submit', (e) => {
+  if (e.target.id !== 'scan-confirm-form') return;
+  e.preventDefault();
+  const name = document.getElementById('scan-res-name').value.trim();
+  const category = document.getElementById('scan-res-cat').value;
+  const qty = Math.max(1, parseInt(document.getElementById('scan-res-qty').value, 10) || 1);
+  if (!name) return;
+
+  const base = ui.lastScanResult || {};
+
+  if (ui.scannerMode === 'cart') {
+    addShoppingItem(
+      {
+        product_id: base.product_id || null,
+        barcode: base.barcode || null,
+        name,
+        brand: base.brand || '',
+        category,
+        image_url: base.image_url || '',
+        qty,
+        status: 'in_cart',
+      },
+      { replaceQty: false }
+    );
+    showToast(`🛒 +${qty} ${name} dans Mon Caddie`, { variant: 'success' });
+    scannerResultEl.innerHTML = `<div class="item-name">✅ ${escapeHtml(name)} ajouté au caddie (×${qty})</div>
+      <p class="muted-text">Tu peux scanner le produit suivant.</p>`;
+    resetScanCooldown();
+    resumeScanning();
+    return;
+  }
+
+  // Mode 'add': Stock direct
+  if (base.product_id) {
+    const existing = findProductById(base.product_id);
+    if (existing && (existing.name !== name || existing.category !== category)) {
+      upsertProduct({ ...existing, name, category });
+    }
+    const res = adjustStock(base.product_id, qty, 'purchase');
+    showToast(`📥 +${qty} ${res.product.name} en stock (total : ${res.product.stock_qty})`, {
+      variant: 'success',
+    });
+  } else {
+    const created = upsertProduct(
+      {
+        barcode: base.barcode || null,
+        name,
+        brand: base.brand || '',
+        category,
+        image_url: base.image_url || '',
+        stock_qty: qty,
+        min_stock: 1,
+        pack_size: base.pack_size || 1,
+      },
+      { logReason: 'purchase' }
+    );
+    showToast(`📥 "${created.name}" créé avec ${qty} en stock`, { variant: 'success' });
+  }
+  scannerResultEl.innerHTML = `<div class="item-name">✅ +${qty} ${escapeHtml(name)} ajouté au stock</div>
+    <p class="muted-text">Tu peux scanner le produit suivant.</p>`;
+  resetScanCooldown();
+  resumeScanning();
+});
+
+// Product modal events
+productCloseBtn.addEventListener('click', closeProductModal);
+productModal.addEventListener('click', (e) => {
+  if (e.target === productModal) closeProductModal();
+});
+
+prodScanBarcodeBtn.addEventListener('click', () => {
+  productModal.classList.add('hidden');
+  openScannerModal('add', { returnToProductModal: true });
+});
+
+productForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const id = prodIdInput.value || null;
+  const name = prodNameInput.value.trim();
+  if (!name) return;
+
+  const saved = upsertProduct(
+    {
+      id,
+      name,
+      brand: prodBrandInput.value.trim(),
+      category: prodCategorySelect.value,
+      barcode: prodBarcodeInput.value,
+      stock_qty: Math.max(0, parseInt(prodStockInput.value, 10) || 0),
+      min_stock: Math.max(0, parseInt(prodMinStockInput.value, 10) || 0),
+      pack_size: Math.max(1, parseInt(prodPackSizeInput.value, 10) || 1),
+      unit: prodUnitInput.value.trim() || 'pièce',
+      expiry_date: prodExpiryInput.value || null,
+      notes: prodNotesInput.value.trim(),
+    },
+    { logReason: 'manual' }
+  );
+
+  closeProductModal();
+  showToast(`Produit "${saved.name}" enregistré`, { variant: 'success' });
+});
+
+prodDeleteBtn.addEventListener('click', () => {
+  const id = prodIdInput.value;
+  if (!id) return;
+  if (confirm('Supprimer ce produit de ton stock ?')) {
+    deleteProduct(id);
+    closeProductModal();
+    showToast('Produit supprimé');
+  }
+});
+
+// --- Boot ---
+
+subscribe(renderActiveView);
+subscribeSync(renderHeaderAndNav);
+
+if (
+  'serviceWorker' in navigator &&
+  (window.location.protocol === 'https:' ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1')
+) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+(async () => {
+  renderActiveView();
+  const { importedFromHash } = await initStore();
+  if (importedFromHash) {
+    showToast('Configuration Supabase importée et synchronisée !', { variant: 'success', duration: 4500 });
+  }
+})();
+})();
