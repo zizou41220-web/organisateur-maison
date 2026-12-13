@@ -1,13 +1,14 @@
 -- Organisateur Maison — Schéma Supabase (PostgreSQL)
 -- Copiez-collez tout ce script dans Supabase -> SQL Editor -> New query -> Run.
--- Ce script est sûr à ré-exécuter sur une base existante (ne supprime aucune donnée).
+-- Ce script est sûr à ré-exécuter sur une base existante (migration non destructive).
 
 create extension if not exists pgcrypto;
 
 -- 1. Catalogue et stock des produits
 create table if not exists public.organisateur_produits (
   id uuid primary key default gen_random_uuid(),
-  barcode text unique,
+  user_id uuid default auth.uid(),
+  barcode text,
   name text not null,
   brand text not null default '',
   category text not null default 'Épicerie',
@@ -20,19 +21,32 @@ create table if not exists public.organisateur_produits (
   is_opened boolean not null default false,
   expiry_lots jsonb not null default '[]'::jsonb,
   notes text not null default '',
+  deleted_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
 -- Migration non-destructive si la table existait déjà
 alter table public.organisateur_produits
+  add column if not exists user_id uuid default auth.uid();
+alter table public.organisateur_produits
   add column if not exists is_opened boolean not null default false;
 alter table public.organisateur_produits
   add column if not exists expiry_lots jsonb not null default '[]'::jsonb;
+alter table public.organisateur_produits
+  add column if not exists deleted_at timestamptz;
+
+alter table public.organisateur_produits
+  drop constraint if exists organisateur_produits_barcode_key;
+
+create unique index if not exists idx_organisateur_produits_barcode_active
+  on public.organisateur_produits (user_id, barcode)
+  where barcode is not null and deleted_at is null;
 
 -- 2. Liste de courses ('todo') et caddie en cours ('in_cart')
 create table if not exists public.organisateur_courses (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid default auth.uid(),
   product_id uuid references public.organisateur_produits(id) on delete set null,
   barcode text,
   name text not null,
@@ -40,14 +54,24 @@ create table if not exists public.organisateur_courses (
   category text not null default 'Épicerie',
   image_url text not null default '',
   qty integer not null default 1 check (qty >= 1),
+  pack_size integer not null default 1 check (pack_size >= 1),
   status text not null default 'todo' check (status in ('todo', 'in_cart')),
+  deleted_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
+alter table public.organisateur_courses
+  add column if not exists user_id uuid default auth.uid();
+alter table public.organisateur_courses
+  add column if not exists pack_size integer not null default 1;
+alter table public.organisateur_courses
+  add column if not exists deleted_at timestamptz;
+
 -- 3. Historique des mouvements de stock
 create table if not exists public.organisateur_mouvements (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid default auth.uid(),
   product_id uuid references public.organisateur_produits(id) on delete set null,
   product_name text not null,
   delta integer not null,
@@ -55,10 +79,30 @@ create table if not exists public.organisateur_mouvements (
   created_at timestamptz not null default now()
 );
 
+alter table public.organisateur_mouvements
+  add column if not exists user_id uuid default auth.uid();
+
+-- Rattachement automatique des anciennes lignes sans user_id si vous avez un seul compte dans Supabase Auth.
+-- Si vous créez votre compte APRÈS avoir exécuté ce script, ré-exécutez simplement ce script ensuite.
+do $$
+declare
+  sole_user_id uuid;
+begin
+  if (select count(*) from auth.users) = 1 then
+    select id into sole_user_id from auth.users limit 1;
+    update public.organisateur_produits set user_id = sole_user_id where user_id is null;
+    update public.organisateur_courses set user_id = sole_user_id where user_id is null;
+    update public.organisateur_mouvements set user_id = sole_user_id where user_id is null;
+  end if;
+end $$;
+
 -- Index pour les recherches et le tri
 create index if not exists idx_organisateur_produits_barcode on public.organisateur_produits (barcode);
+create index if not exists idx_organisateur_produits_user on public.organisateur_produits (user_id);
 create index if not exists idx_organisateur_courses_status on public.organisateur_courses (status);
+create index if not exists idx_organisateur_courses_user on public.organisateur_courses (user_id);
 create index if not exists idx_organisateur_mouvements_created_at on public.organisateur_mouvements (created_at desc);
+create index if not exists idx_organisateur_mouvements_user on public.organisateur_mouvements (user_id);
 
 -- Trigger automatique pour updated_at
 create or replace function public.organisateur_set_updated_at()
@@ -81,8 +125,9 @@ create trigger trg_organisateur_courses_updated_at
   before update on public.organisateur_courses
   for each row execute function public.organisateur_set_updated_at();
 
--- Row Level Security (RLS)
--- Accès réservé aux utilisateurs connectés via Supabase Auth (votre compte foyer).
+-- Row Level Security (RLS) strict par compte utilisateur (auth.uid())
+-- Conseil : une fois votre compte foyer créé dans l'appli, désactivez "Allow new users to sign up"
+-- dans Supabase -> Authentication -> Sign In / Providers pour bloquer toute inscription extérieure.
 alter table public.organisateur_produits enable row level security;
 alter table public.organisateur_courses enable row level security;
 alter table public.organisateur_mouvements enable row level security;
@@ -91,22 +136,22 @@ drop policy if exists "Organisateur acces produits" on public.organisateur_produ
 create policy "Organisateur acces produits"
   on public.organisateur_produits
   for all
-  using (auth.role() = 'authenticated')
-  with check (auth.role() = 'authenticated');
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
 
 drop policy if exists "Organisateur acces courses" on public.organisateur_courses;
 create policy "Organisateur acces courses"
   on public.organisateur_courses
   for all
-  using (auth.role() = 'authenticated')
-  with check (auth.role() = 'authenticated');
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
 
 drop policy if exists "Organisateur acces mouvements" on public.organisateur_mouvements;
 create policy "Organisateur acces mouvements"
   on public.organisateur_mouvements
   for all
-  using (auth.role() = 'authenticated')
-  with check (auth.role() = 'authenticated');
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
 
 -- Activation du temps réel (Realtime) entre smartphone et PC
 do $$

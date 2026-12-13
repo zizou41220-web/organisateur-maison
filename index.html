@@ -175,28 +175,27 @@
             </label>
           </div>
 
-          <div class="field-row">
-            <label class="field">
-              <span>Unité</span>
-              <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
-            </label>
-            <div id="prod-expiry-wrap" class="field">
-              <span>Dates de péremption / Lots (optionnel)</span>
-              <div class="input-with-btn">
-                <input id="prod-expiry" type="date" />
-                <input id="prod-lot-qty" class="lot-qty-input" type="number" min="1" step="1" value="1" title="Quantité du lot" aria-label="Quantité du lot" />
-                <button id="prod-add-lot-btn" class="btn btn-secondary btn-sm" type="button">+ Lot</button>
-              </div>
-              <div class="dlc-shortcuts">
-                <button class="chip-btn" data-dlc-days="3" type="button">+3 j</button>
-                <button class="chip-btn" data-dlc-days="7" type="button">+7 j</button>
-                <button class="chip-btn" data-dlc-days="15" type="button">+15 j</button>
-                <button class="chip-btn" data-dlc-days="30" type="button">+1 mois</button>
-                <button class="chip-btn" data-dlc-days="90" type="button">+3 mois</button>
-                <button class="chip-btn" data-dlc-days="clear" type="button">Effacer</button>
-              </div>
-              <div id="prod-lots-list" class="lots-list"></div>
+          <label class="field">
+            <span>Unité</span>
+            <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
+          </label>
+
+          <div id="prod-expiry-wrap" class="field">
+            <span>Dates de péremption / Lots (optionnel)</span>
+            <div class="input-with-btn">
+              <input id="prod-expiry" type="date" />
+              <input id="prod-lot-qty" class="lot-qty-input" type="number" min="1" step="1" value="1" title="Quantité du lot" aria-label="Quantité du lot" />
+              <button id="prod-add-lot-btn" class="btn btn-secondary btn-sm" type="button">+ Lot</button>
             </div>
+            <div class="dlc-shortcuts">
+              <button class="chip-btn" data-dlc-days="3" type="button">+3 j</button>
+              <button class="chip-btn" data-dlc-days="7" type="button">+7 j</button>
+              <button class="chip-btn" data-dlc-days="15" type="button">+15 j</button>
+              <button class="chip-btn" data-dlc-days="30" type="button">+1 mois</button>
+              <button class="chip-btn" data-dlc-days="90" type="button">+3 mois</button>
+              <button class="chip-btn" data-dlc-days="clear" type="button">Effacer</button>
+            </div>
+            <div id="prod-lots-list" class="lots-list"></div>
           </div>
 
           <label class="toggle-row">

@@ -108,7 +108,7 @@
           const code = normalizeBarcode(decodedText);
           if (!code) return;
           const now = Date.now();
-          if (code === lastCode && now - lastScanAt < 1800) {
+          if (code === lastCode && now - lastScanAt < 2500) {
             return;
           }
           lastCode = code;
@@ -179,6 +179,11 @@
     lastScanAt = 0;
   }
 
+  function refreshScanCooldown(code) {
+    lastCode = normalizeBarcode(code) || '';
+    lastScanAt = Date.now();
+  }
+
   function isScannerRunning() {
     return Boolean(qrInstance && runningElementId);
   }
@@ -190,6 +195,7 @@
     pauseScanning,
     resumeScanning,
     resetScanCooldown,
+    refreshScanCooldown,
     isScannerRunning,
   };
 })();

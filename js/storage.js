@@ -78,12 +78,21 @@ let authState = {
   user: null,
   loading: false,
 };
+let manualAuthInFlight = false;
+let storageQuotaWarned = false;
 
 function saveStateToDisk() {
   try {
     localStorage.setItem(STATE_KEY, JSON.stringify(state));
+    storageQuotaWarned = false;
   } catch {
-    // Ignore storage quota warnings
+    if (!storageQuotaWarned) {
+      storageQuotaWarned = true;
+      setSyncState({
+        status: 'error',
+        message: 'Mémoire pleine sur cet appareil — exporte/supprime des données.',
+      });
+    }
   }
 }
 
@@ -206,9 +215,28 @@ function importConfigFromUrlHash() {
     if (!match) return false;
     const cfg = decodeBase64UrlJson(match[1]);
     if (cfg && typeof cfg.url === 'string' && typeof cfg.anonKey === 'string' && cfg.url && cfg.anonKey) {
+      const cleanUrl = normalizeSupabaseUrl(cfg.url);
+      let parsed = null;
+      try {
+        parsed = new URL(cleanUrl);
+      } catch {
+        return false;
+      }
+      if (parsed.protocol !== 'https:') {
+        return false;
+      }
+      const existing = getSupabaseConfig();
+      const isDifferent = existing && (existing.url !== cleanUrl || existing.anonKey !== cfg.anonKey.trim());
+      if (
+        isDifferent &&
+        typeof window.confirm === 'function' &&
+        !window.confirm(`Remplacer la configuration Supabase actuelle par ${cleanUrl} ?`)
+      ) {
+        return false;
+      }
       localStorage.setItem(
         SUPABASE_CFG_KEY,
-        JSON.stringify({ url: normalizeSupabaseUrl(cfg.url), anonKey: cfg.anonKey.trim() })
+        JSON.stringify({ url: cleanUrl, anonKey: cfg.anonKey.trim() })
       );
       if (
         window.location.protocol !== 'file:' &&
@@ -256,7 +284,7 @@ async function ensureSupabaseClient() {
     if (prevId !== nextId) {
       setAuthState({ user: nextUser });
     }
-    if (event === 'SIGNED_IN' && nextUser) {
+    if (event === 'SIGNED_IN' && nextUser && !manualAuthInFlight) {
       syncNow().catch(() => {});
       startRealtime().catch(() => {});
     } else if (event === 'SIGNED_OUT') {
@@ -275,7 +303,7 @@ function isAuthOrRlsError(err) {
 
 function isMissingColumnError(err) {
   const txt = `${err?.message || ''} ${err?.details || ''}`;
-  return /(expiry_lots|is_opened)/i.test(txt) && /(column|schema cache)/i.test(txt);
+  return /(expiry_lots|is_opened|deleted_at|user_id|pack_size)/i.test(txt) && /(column|schema cache)/i.test(txt);
 }
 
 async function signInWithPassword(email, password) {
@@ -283,6 +311,7 @@ async function signInWithPassword(email, password) {
   if (!cleanEmail || !password) {
     return { ok: false, message: 'Renseigne ton email et ton mot de passe.' };
   }
+  manualAuthInFlight = true;
   setAuthState({ loading: true });
   try {
     const client = await ensureSupabaseClient();
@@ -298,6 +327,7 @@ async function signInWithPassword(email, password) {
   } catch (err) {
     return { ok: false, message: err?.message || 'Erreur de connexion' };
   } finally {
+    manualAuthInFlight = false;
     setAuthState({ loading: false });
   }
 }
@@ -307,6 +337,7 @@ async function signUpWithPassword(email, password) {
   if (!cleanEmail || !password || password.length < 6) {
     return { ok: false, message: 'Renseigne un email valide et un mot de passe (6 caractères min).' };
   }
+  manualAuthInFlight = true;
   setAuthState({ loading: true });
   try {
     const client = await ensureSupabaseClient();
@@ -331,6 +362,7 @@ async function signUpWithPassword(email, password) {
   } catch (err) {
     return { ok: false, message: err?.message || 'Impossible de créer le compte' };
   } finally {
+    manualAuthInFlight = false;
     setAuthState({ loading: false });
   }
 }
@@ -489,9 +521,9 @@ function cleanProductRow(p) {
     min_stock: Math.max(0, parseInt(p.min_stock ?? 1, 10) || 0),
     pack_size: Math.max(1, parseInt(p.pack_size ?? 1, 10) || 1),
     unit: String(p.unit || 'pièce').trim() || 'pièce',
-    expiry_date: earliestLotDate || fallbackDate,
+    expiry_date: stockQty === 0 ? null : earliestLotDate || fallbackDate,
     is_opened: Boolean(p.is_opened && stockQty > 0),
-    expiry_lots: lots,
+    expiry_lots: stockQty === 0 ? [] : lots,
     notes: String(p.notes || '').trim(),
     created_at: p.created_at || now,
     updated_at: p.updated_at || now,
@@ -509,6 +541,7 @@ function cleanShoppingRow(item) {
     category: String(item.category || 'Épicerie').trim() || 'Épicerie',
     image_url: String(item.image_url || '').trim(),
     qty: Math.max(1, parseInt(item.qty ?? 1, 10) || 1),
+    pack_size: Math.max(1, parseInt(item.pack_size ?? 1, 10) || 1),
     status: item.status === 'in_cart' ? 'in_cart' : 'todo',
     created_at: item.created_at || now,
     updated_at: item.updated_at || now,
@@ -602,6 +635,7 @@ const SHOPPING_COMPARE_FIELDS = [
   'category',
   'image_url',
   'qty',
+  'pack_size',
   'status',
 ];
 
@@ -644,6 +678,11 @@ async function syncNow({ silent = false } = {}) {
     return { ok: false, localOnly: true };
   }
 
+  if (!authState.user) {
+    setSyncState({ status: 'auth_required', message: 'Connexion requise' });
+    return { ok: false, authRequired: true };
+  }
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     setSyncState({ status: 'offline', message: 'Hors-ligne (en attente de réseau)', lastSyncAt: state.lastSyncAt });
     return { ok: false, offline: true };
@@ -661,27 +700,33 @@ async function syncNow({ silent = false } = {}) {
 
   try {
     const client = await ensureSupabaseClient();
+    const userId = authState.user.id;
+    const deletedAtIso = new Date().toISOString();
 
-    // 1. Push pending deletes first
+    // 1. Push pending deletes as soft-delete tombstones so other devices never resurrect them
     if (state.pendingDeletes.shoppingItems.length > 0) {
       const { error } = await client
         .from(TABLES.shoppingItems)
-        .delete()
+        .update({ deleted_at: deletedAtIso, updated_at: deletedAtIso })
         .in('id', state.pendingDeletes.shoppingItems);
       if (error) throw error;
       state.pendingDeletes.shoppingItems = [];
     }
 
     if (state.pendingDeletes.products.length > 0) {
-      const { error } = await client.from(TABLES.products).delete().in('id', state.pendingDeletes.products);
+      const { error } = await client
+        .from(TABLES.products)
+        .update({ deleted_at: deletedAtIso, updated_at: deletedAtIso, barcode: null })
+        .in('id', state.pendingDeletes.products);
       if (error) throw error;
       state.pendingDeletes.products = [];
     }
 
-    // 2. Pull remote products and shopping_items to reconcile before pushing
+    // 2. Pull remote active rows + recent tombstones (30d) to propagate deletions
+    const cutoffIso = new Date(Date.now() - 30 * 86400000).toISOString();
     const [prodRes, shopRes, movRes] = await Promise.all([
-      client.from(TABLES.products).select('*'),
-      client.from(TABLES.shoppingItems).select('*'),
+      client.from(TABLES.products).select('*').or(`deleted_at.is.null,deleted_at.gte.${cutoffIso}`),
+      client.from(TABLES.shoppingItems).select('*').or(`deleted_at.is.null,deleted_at.gte.${cutoffIso}`),
       client.from(TABLES.movements).select('*').order('created_at', { ascending: false }).limit(120),
     ]);
 
@@ -689,48 +734,77 @@ async function syncNow({ silent = false } = {}) {
     if (shopRes.error) throw shopRes.error;
     if (movRes.error) throw movRes.error;
 
+    const allRemoteProds = prodRes.data || [];
+    const activeRemoteProds = allRemoteProds.filter((r) => !r.deleted_at);
+    const remoteDeletedProdIds = allRemoteProds.filter((r) => r.deleted_at).map((r) => r.id);
+
+    const allRemoteShop = shopRes.data || [];
+    const activeRemoteShop = allRemoteShop.filter((r) => !r.deleted_at);
+    const remoteDeletedShopIds = allRemoteShop.filter((r) => r.deleted_at).map((r) => r.id);
+
     const remoteProdById = new Map(
-      (prodRes.data || []).map((r) => {
+      activeRemoteProds.map((r) => {
         const cleaned = cleanProductRow(r);
         return [cleaned.id, cleaned];
       })
     );
     const remoteShopById = new Map(
-      (shopRes.data || []).map((r) => {
+      activeRemoteShop.map((r) => {
         const cleaned = cleanShoppingRow(r);
         return [cleaned.id, cleaned];
       })
     );
 
-    const { merged: mergedProducts, idRemap } = mergeByUpdatedAtAndBarcode(
+    const { merged: rawMergedProducts, idRemap } = mergeByUpdatedAtAndBarcode(
       state.products,
-      prodRes.data || [],
-      state.pendingDeletes.products
+      activeRemoteProds,
+      [...state.pendingDeletes.products, ...remoteDeletedProdIds]
     );
 
-    const remappedLocalShopping = state.shoppingItems.map((item) =>
-      item.product_id && idRemap.has(item.product_id)
-        ? { ...item, product_id: idRemap.get(item.product_id) }
-        : item
-    );
+    // Deduplicate conflicting barcodes across distinct IDs before upsert
+    const seenBarcodeOwners = new Map();
+    const mergedProducts = rawMergedProducts
+      .slice()
+      .sort((a, b) => toTimestamp(b.updated_at) - toTimestamp(a.updated_at))
+      .map((p) => {
+        if (!p.barcode) return p;
+        if (seenBarcodeOwners.has(p.barcode)) {
+          return { ...p, barcode: null, updated_at: new Date().toISOString() };
+        }
+        seenBarcodeOwners.set(p.barcode, p.id);
+        return p;
+      });
+
+    const validProductIds = new Set(mergedProducts.map((p) => p.id));
+    const remappedLocalShopping = state.shoppingItems.map((item) => {
+      const remappedPid = item.product_id && idRemap.has(item.product_id) ? idRemap.get(item.product_id) : item.product_id;
+      return {
+        ...item,
+        product_id: remappedPid && validProductIds.has(remappedPid) ? remappedPid : null,
+      };
+    });
 
     const mergedShopping = mergeSimpleById(
       remappedLocalShopping,
-      shopRes.data || [],
-      state.pendingDeletes.shoppingItems,
+      activeRemoteShop,
+      [...state.pendingDeletes.shoppingItems, ...remoteDeletedShopIds],
       cleanShoppingRow
     );
 
     // 3. Push only changed/missing products & shopping_items to avoid Realtime feedback loops
-    const productsToPush = mergedProducts.filter((p) => {
-      const remote = remoteProdById.get(p.id);
-      return !remote || !rowsEqual(p, remote, PRODUCT_COMPARE_FIELDS);
-    });
+    const productsToPush = mergedProducts
+      .filter((p) => {
+        const remote = remoteProdById.get(p.id);
+        return !remote || !rowsEqual(p, remote, PRODUCT_COMPARE_FIELDS);
+      })
+      .map((p) => ({ ...p, user_id: userId, deleted_at: null }));
 
-    const shoppingToPush = mergedShopping.filter((s) => {
-      const remote = remoteShopById.get(s.id);
-      return !remote || !rowsEqual(s, remote, SHOPPING_COMPARE_FIELDS);
-    });
+    const shoppingToPush = mergedShopping
+      .filter((s) => {
+        const remote = remoteShopById.get(s.id);
+        return !remote || !rowsEqual(s, remote, SHOPPING_COMPARE_FIELDS);
+      })
+      .map((s) => ({ ...s, user_id: userId, deleted_at: null }));
 
     if (productsToPush.length > 0) {
       const { error } = await client.from(TABLES.products).upsert(productsToPush, { onConflict: 'id' });
@@ -742,18 +816,22 @@ async function syncNow({ silent = false } = {}) {
       if (error) throw error;
     }
 
-    // 4. Push & merge recent movements (append-only by id)
+    // 4. Push & merge recent movements (append-only by id, FK-safe product_id)
     const remoteMovIds = new Set((movRes.data || []).map((m) => m.id));
     const localUnsyncedMovs = state.movements
       .slice(0, 60)
-      .map((m) => ({
-        id: m.id,
-        product_id: m.product_id && idRemap.has(m.product_id) ? idRemap.get(m.product_id) : m.product_id || null,
-        product_name: m.product_name || 'Article',
-        delta: parseInt(m.delta, 10) || 0,
-        reason: m.reason || 'manual',
-        created_at: m.created_at || new Date().toISOString(),
-      }))
+      .map((m) => {
+        const mappedPid = m.product_id && idRemap.has(m.product_id) ? idRemap.get(m.product_id) : m.product_id;
+        return {
+          id: m.id,
+          user_id: userId,
+          product_id: mappedPid && validProductIds.has(mappedPid) ? mappedPid : null,
+          product_name: m.product_name || 'Article',
+          delta: parseInt(m.delta, 10) || 0,
+          reason: m.reason || 'manual',
+          created_at: m.created_at || new Date().toISOString(),
+        };
+      })
       .filter((m) => !remoteMovIds.has(m.id));
 
     if (localUnsyncedMovs.length > 0) {
@@ -831,18 +909,22 @@ async function initStore() {
   });
 
   if (getSupabaseConfig()) {
-    const client = await ensureSupabaseClient();
-    if (client) {
-      try {
+    try {
+      const client = await ensureSupabaseClient();
+      if (client) {
         const { data } = await client.auth.getSession();
         setAuthState({ user: data?.session?.user || null });
-      } catch {
-        setAuthState({ user: null });
       }
-    }
-    await syncNow();
-    if (authState.user || syncState.status === 'synced') {
-      await startRealtime();
+      await syncNow();
+      if (authState.user) {
+        await startRealtime();
+      }
+    } catch {
+      setAuthState({ user: null });
+      setSyncState({
+        status: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error',
+        message: 'Hors-ligne (données locales disponibles)',
+      });
     }
   } else {
     setSyncState({ status: 'local', message: 'Stockage local', lastSyncAt: state.lastSyncAt });
@@ -962,6 +1044,13 @@ function adjustStock(productId, delta, reason = 'manual') {
   const product = findProductById(productId);
   if (!product) return null;
 
+  const previousSnapshot = {
+    stock_qty: product.stock_qty,
+    expiry_date: product.expiry_date,
+    expiry_lots: normalizeExpiryLots(product.expiry_lots),
+    is_opened: product.is_opened,
+  };
+
   const nextQty = Math.max(0, product.stock_qty + delta);
   const appliedDelta = nextQty - product.stock_qty;
   const now = new Date().toISOString();
@@ -1017,7 +1106,29 @@ function adjustStock(productId, delta, reason = 'manual') {
 
   notifyState();
   scheduleSync();
-  return { product: updated, appliedDelta, autoAddedToShopping };
+  return { product: updated, appliedDelta, autoAddedToShopping, previousSnapshot };
+}
+
+function restoreProductSnapshot(productId, snapshot) {
+  const product = findProductById(productId);
+  if (!product || !snapshot) return null;
+  const now = new Date().toISOString();
+  const delta = (snapshot.stock_qty ?? product.stock_qty) - product.stock_qty;
+  const restored = cleanProductRow({
+    ...product,
+    stock_qty: snapshot.stock_qty,
+    expiry_date: snapshot.expiry_date,
+    expiry_lots: snapshot.expiry_lots,
+    is_opened: snapshot.is_opened,
+    updated_at: now,
+  });
+  state.products = state.products.map((p) => (p.id === productId ? restored : p));
+  if (delta !== 0) {
+    recordMovement(restored, delta, 'manual');
+  }
+  notifyState();
+  scheduleSync();
+  return restored;
 }
 
 function toggleProductOpened(productId) {
@@ -1069,7 +1180,8 @@ function deleteProduct(productId) {
   state.shoppingItems = state.shoppingItems.map((item) =>
     item.product_id === productId ? { ...item, product_id: null, updated_at: new Date().toISOString() } : item
   );
-  if (!state.pendingDeletes.products.includes(productId)) {
+  state.movements = state.movements.map((m) => (m.product_id === productId ? { ...m, product_id: null } : m));
+  if (getSupabaseConfig() && !state.pendingDeletes.products.includes(productId)) {
     state.pendingDeletes.products.push(productId);
   }
   notifyState();
@@ -1117,6 +1229,7 @@ function addShoppingItem(itemData, { replaceQty = false } = {}) {
       brand: itemData.brand || existing.brand,
       category: itemData.category || existing.category,
       image_url: itemData.image_url || existing.image_url,
+      pack_size: itemData.pack_size || existing.pack_size || 1,
       qty: nextQty,
       status: targetStatus === 'in_cart' ? 'in_cart' : existing.status,
       updated_at: now,
@@ -1162,7 +1275,7 @@ function updateShoppingItem(id, patch) {
 
 function deleteShoppingItem(id) {
   state.shoppingItems = state.shoppingItems.filter((item) => item.id !== id);
-  if (!state.pendingDeletes.shoppingItems.includes(id)) {
+  if (getSupabaseConfig() && !state.pendingDeletes.shoppingItems.includes(id)) {
     state.pendingDeletes.shoppingItems.push(id);
   }
   notifyState();
@@ -1200,7 +1313,7 @@ function validateCartItemInternal(item) {
       image_url: item.image_url,
       stock_qty: item.qty,
       min_stock: 1,
-      pack_size: 1,
+      pack_size: item.pack_size || 1,
       unit: 'pièce',
       created_at: now,
       updated_at: now,
@@ -1211,7 +1324,7 @@ function validateCartItemInternal(item) {
   }
 
   state.shoppingItems = state.shoppingItems.filter((s) => s.id !== item.id);
-  if (!state.pendingDeletes.shoppingItems.includes(item.id)) {
+  if (getSupabaseConfig() && !state.pendingDeletes.shoppingItems.includes(item.id)) {
     state.pendingDeletes.shoppingItems.push(item.id);
   }
   return product;
@@ -1302,10 +1415,20 @@ function exportBackupJson() {
   );
 }
 
+function lockProductCategory(productId) {
+  if (!productId) return;
+  const current = Array.isArray(state.settings.lockedCategoryIds) ? state.settings.lockedCategoryIds : [];
+  if (!current.includes(productId)) {
+    updateSettings({ lockedCategoryIds: [...current, productId] });
+  }
+}
+
 function reclassifyAllProducts() {
   const now = new Date().toISOString();
+  const locked = new Set(Array.isArray(state.settings.lockedCategoryIds) ? state.settings.lockedCategoryIds : []);
   let updatedCount = 0;
   state.products = state.products.map((p) => {
+    if (locked.has(p.id)) return p;
     const inferred = inferCategory(`${p.name} ${p.brand}`);
     if (inferred && inferred !== p.category) {
       updatedCount += 1;
@@ -1360,6 +1483,7 @@ function importBackupJson(jsonText) {
     findProductByName,
     upsertProduct,
     adjustStock,
+    restoreProductSnapshot,
     toggleProductOpened,
     addStockWithExpiry,
     deleteProduct,
@@ -1371,6 +1495,7 @@ function importBackupJson(jsonText) {
     validateAllCartToStock,
     addLowStockItemsToShopping,
     loadDemoData,
+    lockProductCategory,
     reclassifyAllProducts,
     exportBackupJson,
     importBackupJson,

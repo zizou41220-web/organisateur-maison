@@ -23,7 +23,12 @@
   function parsePackSize(quantityStr = '') {
     const str = String(quantityStr || '').trim();
     if (!str) return 1;
-    const multMatch = str.match(/^(\d{1,2})\s*[x×*]\s*\d/i) || str.match(/(?:lot\s*de|pack\s*de)\s*(\d{1,2})/i);
+    const multMatch =
+      str.match(/(\d{1,2})\s*[x×*]\s*\d/i) ||
+      str.match(/(?:lot|pack)\s*(?:de\s*)?(\d{1,2})\b/i) ||
+      str.match(
+        /\b(\d{1,2})\s*(?:bouteilles?|canettes?|briques?|yaourts?|pots?|tranches?|rouleaux?|capsules?|dosettes?|sachets?|tablettes?|biscuits?|portions?)\b/i
+      );
     if (multMatch) {
       const n = parseInt(multMatch[1], 10);
       if (n >= 2 && n <= 48) return n;

@@ -33,6 +33,7 @@
     vibrateEnabled: true,
     showExpiryDates: false,
     fastScanMode: false,
+    lockedCategoryIds: [],
   };
 
   const DEMO_PRODUCTS = [

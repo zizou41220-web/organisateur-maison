@@ -143,58 +143,98 @@
     const hay = normalizeText(raw).replace(/[-_:]/g, ' ');
     if (!hay) return null;
 
-    if (/(surgel|frozen|glace|sorbet|creme glacee|frite|pizza surgelee|batonnet|magnum|haagen)/.test(hay)) {
-      return 'Surgelés';
+    // 1. Exceptions composées prioritaires (évite les faux positifs)
+    if (/\bcreme\s+(fraiche|liquide|epaisse|dessert|fleurette|entiere|legere)\b/.test(hay)) {
+      return 'Frais';
     }
+    if (/\b(the\s+glace|ice\s+tea|boisson\s+glacee)\b/.test(hay)) {
+      return 'Boissons';
+    }
+    if (/\bsucre\s+glace\b/.test(hay)) {
+      return 'Épicerie';
+    }
+    if (/\b(yaourt|fromage\s+blanc|skyr|petit\s+suisse)\s+aux?\s+fruits?\b/.test(hay)) {
+      return 'Frais';
+    }
+    if (/\b(compote|confiture|sirop\s+de\s+fruits?|pate\s+de\s+fruits?)\b/.test(hay)) {
+      return 'Épicerie';
+    }
+
+    // 2. Surgelés
     if (
-      /(lessive|adoucissant|vaisselle|eponge|javel|nettoyant|detergent|desinfect|sac poubelle|essuie tout|sopalin|balai|serpillere|anti calcaire|detachant|tablette lave|liquide rincage|wc|ajax|paic|ariel|skip|cif|mir|sun)/.test(
+      /\b(surgel\w*|frozen|glaces?|sorbets?|creme\s+glacee|ice\s+creams?|batonnets?|magnum|haagen|frites?\s+surgel\w*|pizzas?\s+surgel\w*)\b/.test(
         hay
       )
     ) {
+      return 'Surgelés';
+    }
+
+    // 3. Entretien (marques contextuelles pour éviter sun->sunflower, mir->mirabelle, skip->skippy)
+    if (
+      /\b(lessive|adoucissant\w*|liquide\s+vaisselle|tablettes?\s+(lave\s+)?vaisselle|lave\s+vaisselle|eponge\w*|javel|nettoyant\w*|detergent\w*|desinfectant\w*|sacs?\s+poubelle|essuie\s+tout|sopalin|balai|serpillere|anti\s+calcaire|detachant\w*|liquide\s+rincage|wc|ajax|paic|ariel|cif|cleaning\s+products?|laundry|dishwashing)\b/.test(
+        hay
+      ) ||
+      /\bsun\s+(tablettes?|vaisselle|tout\s+en\s+1|lave)\b/.test(hay) ||
+      /\bmir\s+(vaisselle|laine|couleurs?|noir|fini)\b/.test(hay) ||
+      /\bskip\s+(lessive|capsules?|liquide|active)\b/.test(hay)
+    ) {
       return 'Entretien';
     }
+
+    // 4. Hygiène & Beauté
     if (
-      /(shampoing|shampoo|gel douche|savon|dentifrice|brosse a dent|deodorant|coton|rasoir|creme|lotion|mouchoir|serviette|tampon|papier toilette|pq|beaute|cosmetic|hygiene|gel hydro|colgate|signal|dove|nivea|loreal|l oreal)/.test(
+      /\b(shamp\w*|gel\s+douche|savon\w*|dentifrice|brosse\s+a\s+dents?|deodorant\w*|cotons?|disques?\s+demaquillants?|rasoir\w*|creme\s+(visage|mains?|corps|solaire|hydratante|nourrissante)|lotion\w*|mouchoirs?|serviettes?\s+hygieniques?|tampons?|papier\s+toilette|pq|couches?|lingettes?\s+bebe|beaute|cosmetics?|personal\s+care|hygiene|gel\s+hydroalcoolique|colgate|signal|dove|nivea|loreal|l\s+oreal)\b/.test(
         hay
       )
     ) {
       return 'Hygiène & Beauté';
     }
+
+    // 5. Boissons
     if (
-      /(eau|evian|volvic|cristaline|vittel|perrier|badoit|jus|nectar|soda|cola|coca|orangina|oasis|icetea|ice tea|limonade|sirop|biere|vin|cidre|champagne|cafe|expresso|dosette|senseo|nespresso|the|infusion|tisane|boisson|beverag|water|juice)/.test(
+      /\b(eau|eaux|evian|volvic|cristaline|vittel|perrier|badoit|jus|nectar|sodas?|cola|coca|orangina|oasis|limonade|sirops?|bieres?|vins?|cidres?|champagnes?|cafes?|expressos?|dosettes?|senseo|nespresso|thes?|infusions?|tisanes?|boissons?|laits?\s+vegeta\w*|beverages?|waters?|juices?|coffees?|teas?|plant\s+based\s+beverages?)\b/.test(
         hay
       )
     ) {
       return 'Boissons';
     }
+
+    // 6. Fruits & Légumes (avec bornes strictes sur ail, pomme, etc.)
     if (
-      /(pomme|poire|banane|orange|clementine|mandarine|citron|fraise|framboise|cerise|raisin|melon|pasteque|kiwi|mangue|ananas|avocat|tomate|salade|laitue|mache|roquette|carotte|pomme de terre|patate|oignon|ail|echalote|courgette|aubergine|poivron|concombre|haricot vert|brocoli|chou|poireau|champignon|epinard|radis|legume|fruit|persil|basilic|coriandre|ciboulette)/.test(
+      /\b(pommes?|poires?|bananes?|oranges?|clementines?|mandarines?|citrons?|fraises?|framboises?|cerises?|raisins?|melons?|pasteques?|kiwis?|mangues?|ananas|avocats?|tomates?|salades?|laitues?|mache|roquette|carottes?|pommes?\s+de\s+terre|patates?|oignons?|ail|echalotes?|courgettes?|aubergines?|poivrons?|concombres?|haricots?\s+verts?|brocolis?|choux?|chou|poireaux?|champignons?|epinards?|radis|legumes?|fruits?|persil|basilic|coriandre|ciboulette|fresh\s+fruits?|fresh\s+vegetables?|fruits\s+and\s+vegetables)\b/.test(
         hay
       )
     ) {
       return 'Fruits & Légumes';
     }
+
+    // 7. Frais
     if (
-      /(lait|lactel|candia|yaourt|yogurt|yogourt|fromage|emmental|gruyere|comte|camembert|brie|chevre|mozzarella|parmesan|raclette|beurre|margarine|creme fraiche|creme liquide|oeuf|jambon|lardon|poulet|dinde|steak|boeuf|porc|veau|agneau|saucisse|merguez|knacki|charcuterie|saumon|cabillaud|thon frais|truite|crevette|poisson|ravioli frais|pate feuilletee|pate brisee|dessert lacte|danone|yoplait|frais|dairy|meat|cheese|butter)/.test(
+      /\b(lait|lactel|candia|yaourts?|yogurts?|yogourts?|fromages?|emmental|gruyere|comte|camembert|brie|chevre|mozzarella|parmesan|raclette|beurre|margarine|oeufs?|jambon|lardons?|poulet|dinde|volaille|steak|boeuf|porc|veau|agneau|saucisses?|merguez|knacki|charcuterie|saumon|cabillaud|truite|crevettes?|poissons?|raviolis?\s+frais|pate\s+feuilletee|pate\s+brisee|desserts?\s+lactes?|danone|yoplait|frais|fraiche|dairy|dairies|meats?|cheeses?|butter|seafood)\b/.test(
         hay
       )
     ) {
       return 'Frais';
     }
+
+    // 8. Maison (sans 'boite' générique)
     if (
-      /(pile|ampoule|bougie|allumette|papier cuisson|papier alu|aluminium|film alimentaire|etirable|sac congelation|boite|bricolage|colle|scotch)/.test(
+      /\b(piles?|ampoules?|bougies?|allumettes?|papier\s+cuisson|papier\s+alu|aluminium|film\s+(alimentaire|etirable)|sacs?\s+congelation|bricolage|colle|scotch|croquettes?|litiere)\b/.test(
         hay
       )
     ) {
       return 'Maison';
     }
+
+    // 9. Épicerie
     if (
-      /(pate|spaghetti|coquillette|penne|tagliatelle|riz|semoule|couscous|quinoa|lentille|haricot|pois chiche|farine|sucre|sel|poivre|epice|huile|vinaigre|moutarde|mayonnaise|ketchup|sauce|pesto|bolognaise|concentre|conserve|thon|sardine|mais|petit pois|biscuit|gateau|chocolat|nutella|pate a tartiner|confiture|miel|cereale|muesli|pain|brioche|biscotte|chips|apero|cacahuete|bonbon)/.test(
+      /\b(pates?|spaghettis?|coquillettes?|penne|tagliatelles?|riz|semoule|couscous|quinoa|lentilles?|haricots?|pois\s+chiches?|farine|sucre|sel|poivre|epices?|huiles?|vinaigres?|moutarde|mayonnaise|ketchup|sauces?|pesto|bolognaise|concentre|conserves?|boites?\s+de|thon|sardines?|mais|petits?\s+pois|soupes?|veloutes?|biscuits?|gateaux?|chocolat|nutella|pate\s+a\s+tartiner|miel|cereales?|muesli|pains?|brioches?|biscottes?|viennoiserie|boulangerie|chips|apero|cacahuetes?|bonbons?|pastas?|snacks?|canned\s+foods?|breads?|breakfast\s+cereals?)\b/.test(
         hay
       )
     ) {
       return 'Épicerie';
     }
+
     return null;
   }
 
