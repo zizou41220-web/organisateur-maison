@@ -112,6 +112,18 @@ declare
 begin
   if (select count(*) from auth.users) = 1 then
     select id into sole_user_id from auth.users limit 1;
+    update public.organisateur_produits p
+    set barcode = null
+    where p.user_id is null
+      and p.barcode is not null
+      and p.deleted_at is null
+      and exists (
+        select 1
+        from public.organisateur_produits existing
+        where existing.user_id = sole_user_id
+          and existing.barcode = p.barcode
+          and existing.deleted_at is null
+      );
     update public.organisateur_produits set user_id = sole_user_id where user_id is null;
     update public.organisateur_courses set user_id = sole_user_id where user_id is null;
     update public.organisateur_mouvements set user_id = sole_user_id where user_id is null;
@@ -167,6 +179,55 @@ begin
   returning *;
 end;
 $$;
+
+-- Fonction RPC sécurisée pour rattacher les anciennes lignes pré-Auth (user_id IS NULL) au compte connecté
+create or replace function public.organisateur_claim_legacy_rows()
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  uid uuid := auth.uid();
+  claimed integer := 0;
+  c integer := 0;
+begin
+  if uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  -- Évite toute collision sur idx_organisateur_produits_barcode_active si un doublon actif existe déjà
+  update public.organisateur_produits p
+  set barcode = null
+  where p.user_id is null
+    and p.barcode is not null
+    and p.deleted_at is null
+    and exists (
+      select 1
+      from public.organisateur_produits existing
+      where existing.user_id = uid
+        and existing.barcode = p.barcode
+        and existing.deleted_at is null
+    );
+
+  update public.organisateur_produits set user_id = uid where user_id is null;
+  get diagnostics c = row_count;
+  claimed := claimed + c;
+
+  update public.organisateur_courses set user_id = uid where user_id is null;
+  get diagnostics c = row_count;
+  claimed := claimed + c;
+
+  update public.organisateur_mouvements set user_id = uid where user_id is null;
+  get diagnostics c = row_count;
+  claimed := claimed + c;
+
+  return claimed;
+end;
+$$;
+
+revoke all on function public.organisateur_claim_legacy_rows() from public;
+grant execute on function public.organisateur_claim_legacy_rows() to authenticated;
 
 -- Row Level Security (RLS) strict par compte utilisateur (auth.uid())
 -- Conseil : une fois votre compte foyer créé dans l'appli, désactivez "Allow new users to sign up"

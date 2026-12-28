@@ -286,6 +286,8 @@
   let syncInFlight = false;
   let syncRequestedAgain = false;
   let stockDeltaRpcAvailable = true;
+  let legacyClaimDoneForUserId = null;
+  let legacyClaimRpcUnavailable = false;
   let legacyProductSchema = false;
   let legacyShoppingSchema = false;
   let lastResumeSyncAt = 0;
@@ -713,6 +715,7 @@
       }
     } finally {
       stopRealtime();
+      legacyClaimDoneForUserId = null;
       setAuthState({ user: null });
       if (clearLocal) {
         state = createEmptyState();
@@ -844,6 +847,8 @@
     localStorage.setItem(SUPABASE_CFG_KEY, JSON.stringify({ url: check.url, anonKey: check.anonKey }));
     supabaseClient = null;
     stockDeltaRpcAvailable = true;
+    legacyClaimDoneForUserId = null;
+    legacyClaimRpcUnavailable = false;
     legacyProductSchema = false;
     legacyShoppingSchema = false;
     await syncNow();
@@ -1104,6 +1109,17 @@
       const userId = authState.user.id;
       const deletedAtIso = new Date().toISOString();
       let schemaWarning = false;
+
+      if (!legacyClaimRpcUnavailable && legacyClaimDoneForUserId !== userId) {
+        const claimRes = await client.rpc('organisateur_claim_legacy_rows');
+        if (claimRes.error) {
+          if (isRpcUnavailableError(claimRes.error)) {
+            legacyClaimRpcUnavailable = true;
+          }
+        } else {
+          legacyClaimDoneForUserId = userId;
+        }
+      }
 
       // Refresh household preferences from user metadata (best effort)
       try {
@@ -1398,6 +1414,13 @@
       if (isAuthOrRlsError(err) && !authState.user) {
         setSyncState({ status: 'auth_required', message: 'Connexion requise' });
         return { ok: false, authRequired: true, message: 'Connecte-toi à ton compte foyer pour synchroniser.' };
+      }
+      if (isAuthOrRlsError(err)) {
+        const rlsMsg = legacyClaimRpcUnavailable
+          ? 'Anciennes données sans propriétaire (RLS) : exécute le nouveau supabase/schema.sql dans SQL Editor puis clique sur Synchroniser.'
+          : "Conflit de droits Supabase (RLS) : ces données appartiennent à un autre compte. Reconnecte-toi avec le compte d'origine ou déconnecte en effaçant les données locales.";
+        setSyncState({ status: 'error', message: rlsMsg, schemaWarning: legacyClaimRpcUnavailable });
+        return { ok: false, message: rlsMsg };
       }
       setSyncState({ status: 'error', message: msg });
       return { ok: false, message: msg };

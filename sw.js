@@ -1,4 +1,4 @@
-const CACHE_NAME = 'organisateur-maison-v8';
+const CACHE_NAME = 'organisateur-maison-v9';
 const IMAGE_CACHE_NAME = 'organisateur-images-v1';
 const MAX_IMAGE_CACHE_ENTRIES = 150;
 const CDN_FETCH_TIMEOUT_MS = 15000;
