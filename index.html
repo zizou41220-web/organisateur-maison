@@ -10,9 +10,10 @@
     <title>Organisateur Maison — Courses & Stock</title>
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="./icons/icon.svg" />
+    <link rel="icon" href="./icons/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon-180.png" />
     <link rel="stylesheet" href="./styles.css" />
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
     <script src="./js/config.js" defer></script>
     <script src="./js/utils.js" defer></script>
@@ -39,6 +40,11 @@
           </button>
         </div>
       </header>
+
+      <div id="sw-update-banner" class="sw-update-banner hidden" role="status">
+        <span>✨ Nouvelle version prête</span>
+        <button id="sw-update-reload-btn" class="btn btn-primary btn-sm" type="button">Mettre à jour</button>
+      </div>
 
       <main id="main-content" class="main-content" aria-live="polite"></main>
 
@@ -78,15 +84,15 @@
         </div>
 
         <div class="scanner-modes" role="tablist" aria-label="Mode du scanner">
-          <button class="mode-btn mode-consume" data-scan-mode="consume" type="button">
+          <button class="mode-btn mode-consume" data-scan-mode="consume" role="tab" aria-selected="true" type="button">
             <span>🍽️ Consommer</span>
             <small>Retirer -1</small>
           </button>
-          <button class="mode-btn mode-cart" data-scan-mode="cart" type="button">
+          <button class="mode-btn mode-cart" data-scan-mode="cart" role="tab" aria-selected="false" type="button">
             <span>🛒 Caddie</span>
             <small>En courses</small>
           </button>
-          <button class="mode-btn mode-add" data-scan-mode="add" type="button">
+          <button class="mode-btn mode-add" data-scan-mode="add" role="tab" aria-selected="false" type="button">
             <span>📥 Stock direct</span>
             <small>À la maison</small>
           </button>
@@ -101,6 +107,16 @@
           <div id="scanner-camera-box" class="scanner-camera-box">
             <div id="scanner-reader" class="scanner-reader"></div>
             <div id="scanner-aim-frame" class="scanner-aim-frame hidden" aria-hidden="true"></div>
+            <div id="scanner-hint-pill" class="scanner-hint-pill hidden"></div>
+            <div id="scanner-cam-controls" class="scanner-cam-controls hidden">
+              <button id="scanner-torch-btn" class="cam-ctrl-btn hidden" type="button" aria-label="Activer ou couper la torche" aria-pressed="false">🔦 Torche</button>
+              <div id="scanner-zoom-group" class="cam-zoom-group hidden" role="group" aria-label="Zoom caméra">
+                <button class="cam-ctrl-btn cam-zoom-btn active" data-zoom="1" type="button">×1</button>
+                <button class="cam-ctrl-btn cam-zoom-btn" data-zoom="1.5" type="button">×1.5</button>
+                <button class="cam-ctrl-btn cam-zoom-btn" data-zoom="2" type="button">×2</button>
+              </div>
+              <button id="scanner-switch-cam-btn" class="cam-ctrl-btn hidden" type="button" aria-label="Changer d'objectif caméra">🔄 Objectif</button>
+            </div>
             <div id="scanner-camera-msg" class="scanner-camera-msg hidden"></div>
           </div>
 
@@ -119,6 +135,8 @@
           <div id="scanner-demo-row" class="scanner-demo-row">
             <button id="scanner-demo-btn" class="chip-btn" type="button">Tester un code-barres (démo)</button>
             <button id="scanner-toggle-cam-btn" class="chip-btn" type="button">⏸️ Couper la caméra</button>
+            <button id="scanner-photo-btn" class="chip-btn" type="button">📸 Photo code-barres</button>
+            <input id="scanner-photo-input" type="file" accept="image/*" capture="environment" class="sr-only" aria-label="Prendre une photo du code-barres" />
           </div>
 
           <div id="scanner-result" class="scanner-result hidden"></div>
@@ -176,8 +194,8 @@
           </div>
 
           <label class="field">
-            <span>Unité</span>
-            <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
+            <span>Emplacement</span>
+            <select id="prod-location"></select>
           </label>
 
           <div id="prod-expiry-wrap" class="field">
@@ -201,18 +219,34 @@
           <label class="toggle-row">
             <div>
               <strong>Produit entamé / ouvert</strong>
-              <small>Indique qu'une unité est déjà ouverte dans le frigo ou le placard.</small>
+              <small id="prod-opened-meta">Indique qu'une unité est déjà ouverte dans le frigo ou le placard.</small>
             </div>
             <input id="prod-opened" class="toggle-switch" type="checkbox" />
           </label>
 
-          <label class="field">
-            <span>Note (optionnel)</span>
-            <input id="prod-notes" type="text" placeholder="Ex : Placard du haut, marque habituelle..." />
-          </label>
+          <details id="prod-advanced-details" class="advanced-details">
+            <summary>Options avancées (seuil cible, unité, note)</summary>
+            <div class="advanced-details-body">
+              <div class="field-row">
+                <label class="field">
+                  <span>Seuil cible</span>
+                  <input id="prod-target-stock" type="number" min="0" step="1" placeholder="Auto (optionnel)" />
+                </label>
+                <label class="field">
+                  <span>Unité</span>
+                  <input id="prod-unit" type="text" placeholder="pièce, brique, paquet..." value="pièce" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Note (optionnel)</span>
+                <input id="prod-notes" type="text" placeholder="Ex : Placard du haut, marque habituelle..." />
+              </label>
+            </div>
+          </details>
 
           <div class="modal-actions">
             <button id="prod-delete-btn" class="btn btn-danger-outline hidden" type="button">Supprimer</button>
+            <button id="prod-add-shop-btn" class="btn btn-secondary hidden" type="button">+ Courses</button>
             <button class="btn btn-primary" type="submit">Enregistrer</button>
           </div>
         </form>

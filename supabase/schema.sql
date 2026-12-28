@@ -19,6 +19,11 @@ create table if not exists public.organisateur_produits (
   unit text not null default 'pièce',
   expiry_date date,
   is_opened boolean not null default false,
+  opened_at timestamptz,
+  location text not null default '',
+  target_stock integer check (target_stock is null or target_stock >= 0),
+  lookup_pending boolean not null default false,
+  variable_weight_prefix text,
   expiry_lots jsonb not null default '[]'::jsonb,
   notes text not null default '',
   deleted_at timestamptz,
@@ -32,6 +37,16 @@ alter table public.organisateur_produits
 alter table public.organisateur_produits
   add column if not exists is_opened boolean not null default false;
 alter table public.organisateur_produits
+  add column if not exists opened_at timestamptz;
+alter table public.organisateur_produits
+  add column if not exists location text not null default '';
+alter table public.organisateur_produits
+  add column if not exists target_stock integer check (target_stock is null or target_stock >= 0);
+alter table public.organisateur_produits
+  add column if not exists lookup_pending boolean not null default false;
+alter table public.organisateur_produits
+  add column if not exists variable_weight_prefix text;
+alter table public.organisateur_produits
   add column if not exists expiry_lots jsonb not null default '[]'::jsonb;
 alter table public.organisateur_produits
   add column if not exists deleted_at timestamptz;
@@ -42,6 +57,10 @@ alter table public.organisateur_produits
 create unique index if not exists idx_organisateur_produits_barcode_active
   on public.organisateur_produits (user_id, barcode)
   where barcode is not null and deleted_at is null;
+
+create index if not exists idx_organisateur_produits_vw_prefix
+  on public.organisateur_produits (user_id, variable_weight_prefix)
+  where variable_weight_prefix is not null and deleted_at is null;
 
 -- 2. Liste de courses ('todo') et caddie en cours ('in_cart')
 create table if not exists public.organisateur_courses (
@@ -55,6 +74,7 @@ create table if not exists public.organisateur_courses (
   image_url text not null default '',
   qty integer not null default 1 check (qty >= 1),
   pack_size integer not null default 1 check (pack_size >= 1),
+  expiry_date date,
   status text not null default 'todo' check (status in ('todo', 'in_cart')),
   deleted_at timestamptz,
   created_at timestamptz not null default now(),
@@ -65,6 +85,8 @@ alter table public.organisateur_courses
   add column if not exists user_id uuid default auth.uid();
 alter table public.organisateur_courses
   add column if not exists pack_size integer not null default 1;
+alter table public.organisateur_courses
+  add column if not exists expiry_date date;
 alter table public.organisateur_courses
   add column if not exists deleted_at timestamptz;
 
@@ -124,6 +146,27 @@ drop trigger if exists trg_organisateur_courses_updated_at on public.organisateu
 create trigger trg_organisateur_courses_updated_at
   before update on public.organisateur_courses
   for each row execute function public.organisateur_set_updated_at();
+
+-- Fonction RPC atomique anti-écrasement multi-appareils pour ajuster le stock par delta
+create or replace function public.organisateur_adjust_stock_delta(
+  p_product_id uuid,
+  p_delta integer
+)
+returns setof public.organisateur_produits
+language plpgsql
+security invoker
+as $$
+begin
+  return query
+  update public.organisateur_produits
+  set stock_qty = greatest(0, stock_qty + p_delta),
+      updated_at = now()
+  where id = p_product_id
+    and user_id = auth.uid()
+    and deleted_at is null
+  returning *;
+end;
+$$;
 
 -- Row Level Security (RLS) strict par compte utilisateur (auth.uid())
 -- Conseil : une fois votre compte foyer créé dans l'appli, désactivez "Allow new users to sign up"

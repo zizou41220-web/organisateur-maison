@@ -270,6 +270,84 @@
     return { state: 'ok', daysLeft, label: `DLC ${parts[2]}/${parts[1]}/${parts[0]}` };
   }
 
+  function validateGs1Checksum(rawCode) {
+    const cleaned = String(rawCode || '').replace(/\s+/g, '');
+    if (!/^\d+$/.test(cleaned)) {
+      return { valid: true, format: 'OTHER', digits: cleaned };
+    }
+    const len = cleaned.length;
+    if (len !== 8 && len !== 12 && len !== 13 && len !== 14) {
+      return { valid: true, format: 'OTHER', digits: cleaned };
+    }
+    let sum = 0;
+    let weight = 3;
+    for (let i = len - 2; i >= 0; i -= 1) {
+      sum += Number(cleaned[i]) * weight;
+      weight = weight === 3 ? 1 : 3;
+    }
+    const computed = (10 - (sum % 10)) % 10;
+    const lastDigit = Number(cleaned[len - 1]);
+    const format =
+      len === 13 ? 'EAN-13' : len === 8 ? 'EAN-8' : len === 12 ? 'UPC-A' : 'GTIN-14';
+    return { valid: computed === lastDigit, format, digits: cleaned };
+  }
+
+  function getBarcodeVariants(rawCode) {
+    const code = normalizeBarcode(rawCode);
+    if (!code) return [];
+    const variants = new Set([code]);
+    if (/^\d{12}$/.test(code)) {
+      variants.add(`0${code}`);
+    }
+    if (/^0\d{12}$/.test(code)) {
+      variants.add(code.slice(1));
+    }
+    if (/^\d{7}$/.test(code)) {
+      variants.add(`0${code}`);
+    }
+    return Array.from(variants);
+  }
+
+  function parseVariableWeightBarcode(rawCode) {
+    const code = String(rawCode || '').replace(/\s+/g, '');
+    if (/^[2][0-9]\d{11}$/.test(code)) {
+      return {
+        isVariableWeight: true,
+        prefix: code.slice(0, 7),
+        department: code.slice(0, 2),
+        productCode: code.slice(2, 7),
+        valueDigits: code.slice(7, 12),
+      };
+    }
+    return { isVariableWeight: false, prefix: null };
+  }
+
+  function formatDaysSince(iso) {
+    if (!iso) return '';
+    const str = String(iso).trim();
+    let date;
+    const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateOnlyMatch) {
+      date = new Date(
+        Number(dateOnlyMatch[1]),
+        Number(dateOnlyMatch[2]) - 1,
+        Number(dateOnlyMatch[3])
+      );
+    } else {
+      date = new Date(str);
+    }
+    if (Number.isNaN(date.getTime())) return '';
+
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const target = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const diffDays = Math.round((today.getTime() - target.getTime()) / 86400000);
+
+    if (diffDays <= 0) return "aujourd'hui";
+    if (diffDays === 1) return 'hier';
+    return `il y a ${diffDays} j`;
+  }
+
   OM.utils = {
     generateId,
     escapeHtml,
@@ -284,5 +362,9 @@
     inferCategory,
     addDaysIso,
     getExpiryStatus,
+    validateGs1Checksum,
+    getBarcodeVariants,
+    parseVariableWeightBarcode,
+    formatDaysSince,
   };
 })();

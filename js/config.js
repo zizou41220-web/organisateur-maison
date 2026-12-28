@@ -27,12 +27,28 @@
     'Autres',
   ];
 
+  const STORAGE_LOCATIONS = [
+    { id: '', label: 'Non précisé', emoji: '📍' },
+    { id: 'Frigo', label: 'Frigo', emoji: '🧊' },
+    { id: 'Congélateur', label: 'Congélateur', emoji: '❄️' },
+    { id: 'Placard', label: 'Placard', emoji: '🚪' },
+    { id: 'Salle de bain', label: 'Salle de bain', emoji: '🛁' },
+    { id: 'Cellier', label: 'Cellier', emoji: '🧺' },
+  ];
+
   const DEFAULT_SETTINGS = {
     autoAddToShopping: true,
     soundEnabled: true,
     vibrateEnabled: true,
-    showExpiryDates: false,
+    showExpiryDates: true,
     fastScanMode: false,
+    fastScanPackMode: false,
+    wakeLockEnabled: true,
+    aisleOrder: [...AISLE_ORDER],
+    theme: 'auto',
+    preferredCameraId: '',
+    allowExtraFormats: false,
+    lookupProxyUrl: '',
     lockedCategoryIds: [],
   };
 
@@ -118,6 +134,7 @@
     CATEGORIES,
     CATEGORY_MAP,
     AISLE_ORDER,
+    STORAGE_LOCATIONS,
     DEFAULT_SETTINGS,
     DEMO_PRODUCTS,
     DEFAULT_SUPABASE_CONFIG,
