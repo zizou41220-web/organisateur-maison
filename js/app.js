@@ -1937,6 +1937,11 @@
       return { source: 'local', product: localProduct, online: null, barcode };
     }
 
+    const localShopItem = findShoppingItemMatch({ barcode });
+    if (localShopItem && ui.scannerMode !== 'consume') {
+      return { source: 'shopping', product: null, shopItem: localShopItem, online: null, barcode };
+    }
+
     abortActiveLookup();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     ui.lookupAbortController = controller;
@@ -2135,12 +2140,18 @@
         online,
       };
 
+      const cartMatch = findShoppingItemMatch({ barcode });
+      const cartMatchNoteHtml =
+        cartMatch && cartMatch.status === 'in_cart'
+          ? `<p class="muted-text">🛒 Ce produit est encore dans <strong>Mon Caddie (×${cartMatch.qty})</strong> — valide ton caddie pour le passer en stock.</p>`
+          : `<p class="muted-text">Ce produit n'est pas encore dans ton stock.</p>`;
+
       renderScannerResultCard(`
         ${buildLookupStatusBadgeHtml(online)}
         <div class="item-name">${
           suggestedName ? `🔍 ${escapeHtml(suggestedName)}` : `❓ Produit inconnu (${escapeHtml(barcode)})`
         }</div>
-        <p class="muted-text">Ce produit n'est pas encore dans ton stock.</p>
+        ${cartMatchNoteHtml}
         ${renderQuickLinkBoxHtml('consume')}
         <div class="scan-res-actions">
           ${retryBtnHtml}
@@ -2191,6 +2202,11 @@
               <div class="item-name">⚡ +${burstQty} ${escapeHtml(product.name)}</div>
               <div class="item-meta">
                 <span>Dans Mon Caddie : <strong>${addedItem.qty}</strong></span>
+                ${
+                  prevQty > 0
+                    ? `<span class="stock-badge low">Déjà ×${prevQty} dans le caddie</span>`
+                    : ''
+                }
                 <span class="location-pill">En stock : ${product.stock_qty}</span>
               </div>
             </div>
@@ -2230,28 +2246,32 @@
       return;
     }
 
-    const existingShop = findShoppingItemMatch({
-      product_id: product?.id,
-      barcode,
-      name: online?.name || '',
-    });
+    const shopMatch = info.shopItem || null;
+    const existingShop =
+      shopMatch ||
+      findShoppingItemMatch({
+        product_id: product?.id,
+        barcode,
+        name: online?.name || '',
+      });
 
     const vwInfo = parseVariableWeightBarcode(barcode);
     const isVariableWeight = onlineStatus === 'variable_weight' || vwInfo.isVariableWeight;
     const variablePrefix = online?.variablePrefix || (vwInfo.isVariableWeight ? vwInfo.prefix : null);
     const shouldMarkPending =
       !product &&
+      !shopMatch &&
       !isVariableWeight &&
       (onlineStatus === 'timeout' ||
         onlineStatus === 'rate_limited' ||
         onlineStatus === 'offline' ||
         onlineStatus === 'aborted');
 
-    const name = product?.name || online?.name || '';
-    const brand = product?.brand || online?.brand || '';
-    const category = product?.category || online?.category || 'Épicerie';
-    const image_url = product?.image_url || online?.image_url || '';
-    const packSize = product?.pack_size || online?.pack_size || 1;
+    const name = product?.name || shopMatch?.name || online?.name || '';
+    const brand = product?.brand || shopMatch?.brand || online?.brand || '';
+    const category = product?.category || shopMatch?.category || online?.category || 'Épicerie';
+    const image_url = product?.image_url || shopMatch?.image_url || online?.image_url || '';
+    const packSize = product?.pack_size || shopMatch?.pack_size || online?.pack_size || 1;
     const defaultQty =
       ui.scannerMode === 'cart' && existingShop && existingShop.status === 'todo'
         ? existingShop.qty
@@ -2260,7 +2280,7 @@
           : 1;
 
     ui.lastScanResult = {
-      product_id: product?.id || null,
+      product_id: product?.id || shopMatch?.product_id || null,
       barcode,
       name,
       brand,
@@ -2274,24 +2294,41 @@
     };
 
     const isCart = ui.scannerMode === 'cart';
-    const isUnknown = info.source === 'unknown' || onlineStatus === 'stub';
+    const isUnknown = !shopMatch && (info.source === 'unknown' || onlineStatus === 'stub');
     const showScanExpiry = getState().settings.showExpiryDates;
     const retryBtnHtml =
       onlineStatus === 'timeout' || onlineStatus === 'rate_limited' || onlineStatus === 'aborted'
         ? `<button class="btn btn-secondary btn-sm" data-scan-action="retry-lookup" type="button">↻ Réessayer</button>`
         : '';
 
-    ui.manualCat.scanConfirm = Boolean(product || (online && online.found && online.category));
+    const submitLabel = isCart
+      ? existingShop && existingShop.status === 'in_cart'
+        ? '🛒 Ajouter encore au caddie'
+        : existingShop && existingShop.status === 'todo'
+          ? '🛒 Passer dans Mon Caddie'
+          : '🛒 Ajouter au caddie'
+      : '📥 Ajouter au stock';
+
+    ui.manualCat.scanConfirm = Boolean(product || shopMatch || (online && online.found && online.category));
 
     renderScannerResultCard(`
-      ${isCart && !product ? renderQuickLinkBoxHtml('cart') : ''}
+      ${isCart && !product && !shopMatch ? renderQuickLinkBoxHtml('cart') : ''}
       <form id="scan-confirm-form" class="modal-form">
         <div class="item-meta">
           <span>Code : <strong>${escapeHtml(barcode)}</strong></span>
           ${
             info.source === 'local'
               ? '<span class="stock-badge expiry">Déjà dans ton catalogue</span>'
-              : buildLookupStatusBadgeHtml(online)
+              : info.source === 'shopping'
+                ? '<span class="stock-badge expiry">Reconnu dans tes courses</span>'
+                : buildLookupStatusBadgeHtml(online)
+          }
+          ${
+            existingShop && existingShop.status === 'in_cart'
+              ? `<span class="stock-badge low">🛒 Déjà dans le caddie (×${existingShop.qty})</span>`
+              : existingShop && existingShop.status === 'todo'
+                ? `<span class="stock-badge expiry">📝 Sur ta liste (×${existingShop.qty})</span>`
+                : ''
           }
           ${
             isCart && product
@@ -2353,7 +2390,7 @@
           }
         </div>
         <button class="btn ${isCart ? 'btn-primary' : 'btn-success'} btn-block" type="submit">
-          ${isCart ? '🛒 Ajouter au caddie' : '📥 Ajouter au stock'}
+          ${submitLabel}
         </button>
       </form>
     `);
